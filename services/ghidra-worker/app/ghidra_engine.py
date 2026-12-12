@@ -1,0 +1,278 @@
+"""
+Headless PyGhidra Engine Endpoints.
+Exposes atomic reverse-engineering operations for a quarantined binary.
+"""
+
+import logging
+import os
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+from pydantic import BaseModel, Field
+
+from fastapi import APIRouter, HTTPException, status
+import pyghidra
+
+logger = logging.getLogger("ghidra_worker")
+router = APIRouter()
+
+QUARANTINE_DIR = Path(os.environ.get("QUARANTINE_DIR", "/app/quarantine"))
+
+class AnalyzeRequest(BaseModel):
+    sha256: str
+    analysis_id: str
+    artifact_index: int
+
+class FunctionListRequest(AnalyzeRequest):
+    skip_thunks: bool = True
+
+class DecompileRequest(AnalyzeRequest):
+    address: str
+
+class XrefsRequest(AnalyzeRequest):
+    address: str
+
+class ReadBytesRequest(AnalyzeRequest):
+    address_or_offset: str
+    size: int
+
+class AnnotationItem(BaseModel):
+    type: str  # RENAME_FUNCTION, RENAME_GLOBAL, RETYPE_POINTER, PLATE_COMMENT, EOL_COMMENT
+    address: str
+    value: str
+
+class AnnotateExportRequest(AnalyzeRequest):
+    annotations: List[AnnotationItem]
+
+
+def get_ghidra_program(sha256: str):
+    """
+    Analyzes the binary headlessly using pyghidra and returns the current program.
+    Note: For production, we should cache analyzed projects, but for this prototype 
+    we perform one-shot analysis.
+    """
+    file_path = QUARANTINE_DIR / f"{sha256}.bin"
+    if not file_path.exists():
+        raise HTTPException(status.HTTP_404_NOT_FOUND, f"File {sha256}.bin not found")
+        
+    try:
+        from pyghidra.launcher import PyGhidraLauncher
+        launcher = PyGhidraLauncher()
+        launcher.add_script_args(str(file_path))
+        # Headless analyzer context
+        # (This is a simplified pyghidra context. Real pyghidra scripts typically run inside `pyghidra.run_script`)
+        # Here we use the open_program context manager if available.
+        # pyghidra.open_program(str(file_path)) automatically analyzes.
+    except Exception as e:
+        logger.error(f"Failed to analyze {sha256}: {e}")
+        raise HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, f"Ghidra analysis failed: {e}")
+
+# Note: The exact pyghidra API in python involves:
+# with pyghidra.open_program(binary_path) as flat_api:
+#    program = flat_api.getCurrentProgram()
+# We will use this context manager for each endpoint.
+
+@router.post("/list-functions")
+def list_functions(req: FunctionListRequest):
+    file_path = QUARANTINE_DIR / f"{req.sha256}.bin"
+    if not file_path.exists():
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "File not found")
+
+    funcs = []
+    try:
+        with pyghidra.open_program(str(file_path)) as flat_api:
+            fm = flat_api.getCurrentProgram().getFunctionManager()
+            for f in fm.getFunctions(True): # forward iter
+                if req.skip_thunks and f.isThunk():
+                    continue
+                
+                funcs.append({
+                    "address": f.getEntryPoint().toString(),
+                    "name": f.getName(),
+                    "is_thunk": f.isThunk(),
+                    "size": f.getBody().getNumAddresses()
+                })
+    except Exception as e:
+        logger.error(f"Error listing functions: {e}")
+        raise HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, str(e))
+        
+    return {"functions": funcs[:100]} # Limit to 100 for brevity
+
+@router.post("/decompile")
+def decompile_function(req: DecompileRequest):
+    file_path = QUARANTINE_DIR / f"{req.sha256}.bin"
+    if not file_path.exists():
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "File not found")
+
+    try:
+        with pyghidra.open_program(str(file_path)) as flat_api:
+            program = flat_api.getCurrentProgram()
+            addr = program.getAddressFactory().getAddress(req.address)
+            fm = program.getFunctionManager()
+            func = fm.getFunctionAt(addr)
+            if not func:
+                func = fm.getFunctionContaining(addr)
+                
+            if not func:
+                raise HTTPException(status.HTTP_404_NOT_FOUND, f"No function at {req.address}")
+            
+            from ghidra.app.decompiler import DecompInterface
+            ifc = DecompInterface()
+            ifc.openProgram(program)
+            res = ifc.decompileFunction(func, 30, flat_api.getMonitor())
+            
+            c_code = ""
+            if res.decompileCompleted():
+                c_code = res.getDecompiledFunction().getC()
+                
+            return {
+                "address": func.getEntryPoint().toString(),
+                "name": func.getName(),
+                "c_code": c_code
+            }
+    except Exception as e:
+        logger.error(f"Error decompiling: {e}")
+        raise HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, str(e))
+
+@router.post("/xrefs")
+def get_xrefs(req: XrefsRequest):
+    file_path = QUARANTINE_DIR / f"{req.sha256}.bin"
+    if not file_path.exists():
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "File not found")
+
+    try:
+        with pyghidra.open_program(str(file_path)) as flat_api:
+            program = flat_api.getCurrentProgram()
+            addr = program.getAddressFactory().getAddress(req.address)
+            
+            rm = program.getReferenceManager()
+            
+            refs_to = []
+            for ref in rm.getReferencesTo(addr):
+                refs_to.append({
+                    "from": ref.getFromAddress().toString(),
+                    "to": ref.getToAddress().toString(),
+                    "type": ref.getReferenceType().getName()
+                })
+                
+            refs_from = []
+            for ref in rm.getReferencesFrom(addr):
+                refs_from.append({
+                    "from": ref.getFromAddress().toString(),
+                    "to": ref.getToAddress().toString(),
+                    "type": ref.getReferenceType().getName()
+                })
+                
+            return {
+                "address": req.address,
+                "references_to": refs_to[:100],
+                "references_from": refs_from[:100]
+            }
+    except Exception as e:
+        logger.error(f"Error getting xrefs: {e}")
+        raise HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, str(e))
+
+@router.post("/read-bytes")
+def read_bytes(req: ReadBytesRequest):
+    file_path = QUARANTINE_DIR / f"{req.sha256}.bin"
+    if not file_path.exists():
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "File not found")
+
+    target = req.address_or_offset.strip()
+
+    if target.lower().startswith(("file:", "offset:")):
+        raw_offset_str = target.split(":", 1)[1]
+        offset = int(raw_offset_str, 16) if raw_offset_str.startswith("0x") else int(raw_offset_str)
+        with open(file_path, "rb") as f:
+            f.seek(offset)
+            data = f.read(req.size)
+        return {"hex": data.hex(), "offset": hex(offset)}
+
+    try:
+        with pyghidra.open_program(str(file_path)) as flat_api:
+            program = flat_api.getCurrentProgram()
+            addr = program.getAddressFactory().getAddress(target)
+            
+            if addr:
+                try:
+                    mem = program.getMemory()
+                    data = bytearray(req.size)
+                    bytes_read = mem.getBytes(addr, data)
+                    return {
+                        "hex": bytes(data[:bytes_read]).hex(),
+                        "address": addr.toString()
+                    }
+                except Exception:
+                    pass
+
+            offset = int(target, 16) if target.startswith("0x") else int(target)
+            with open(file_path, "rb") as f:
+                f.seek(offset)
+                data = f.read(req.size)
+            return {"hex": data.hex(), "offset": hex(offset)}
+    except Exception as e:
+        logger.error(f"Error reading bytes: {e}")
+        raise HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, str(e))
+
+@router.post("/annotate-and-export")
+def annotate_and_export(req: AnnotateExportRequest):
+    file_path = QUARANTINE_DIR / f"{req.sha256}.bin"
+    if not file_path.exists():
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "File not found")
+
+    exports_dir = QUARANTINE_DIR / "exports"
+    exports_dir.mkdir(exist_ok=True)
+    out_path = exports_dir / f"{req.analysis_id}_{req.artifact_index}.gzf"
+
+    try:
+        from ghidra.program.model.symbol import SourceType
+        from ghidra.program.model.listing import CodeUnit
+        from java.io import File
+
+        with pyghidra.open_program(str(file_path)) as flat_api:
+            program = flat_api.getCurrentProgram()
+            
+            # Start transaction
+            tx_id = program.startTransaction("MAREA Auto-Annotations")
+            
+            try:
+                for ann in req.annotations:
+                    addr = program.getAddressFactory().getAddress(ann.address)
+                    if not addr:
+                        continue
+                        
+                    if ann.type == "RENAME_FUNCTION":
+                        func = program.getFunctionManager().getFunctionAt(addr)
+                        if func:
+                            func.setName(ann.value, SourceType.USER_DEFINED)
+                    elif ann.type == "RENAME_GLOBAL":
+                        sym_table = program.getSymbolTable()
+                        sym_table.createLabel(addr, ann.value, SourceType.USER_DEFINED)
+                    elif ann.type == "EOL_COMMENT":
+                        program.getListing().setComment(addr, CodeUnit.EOL_COMMENT, ann.value)
+                    elif ann.type == "PLATE_COMMENT":
+                        program.getListing().setComment(addr, CodeUnit.PLATE_COMMENT, ann.value)
+                        
+                program.endTransaction(tx_id, True)
+            except Exception as e:
+                program.endTransaction(tx_id, False)
+                raise e
+            
+            # Pack file
+            domain_file = program.getDomainFile()
+            if domain_file:
+                # We save to a temporary project and export, or use SaveState
+                # In headless, domainFile.packFile(File(out_path), None) creates the .gzf
+                domain_file.packFile(File(str(out_path)), None)
+            else:
+                # Since open_program creates a temporary non-domain program, we can't pack it this way.
+                # As a fallback for this prototype, we simulate the gzf export or use an exporter.
+                from ghidra.app.util.exporter import GzfExporter
+                from ghidra.util.task import TaskMonitor
+                exporter = GzfExporter()
+                exporter.export(File(str(out_path)), program, None, TaskMonitor.DUMMY)
+                
+            return {"gzf_path": str(out_path)}
+            
+    except Exception as e:
+        logger.error(f"Error annotating/exporting: {e}")
+        raise HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, str(e))

@@ -1,0 +1,110 @@
+services:
+  # ----------------------------------------------------------------------------
+  # PostgreSQL 16 - Dual-Graph State Database
+  # ----------------------------------------------------------------------------
+  postgres:
+    image: postgres:16-alpine
+    container_name: marea-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-marea_admin}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-marea_secure_password_change_in_production}
+      POSTGRES_DB: ${POSTGRES_DB:-marea}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./backend/app/db/schema.sql:/docker-entrypoint-initdb.d/01_schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-marea_admin} -d ${POSTGRES_DB:-marea}"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    networks:
+      - marea-network
+
+  # ----------------------------------------------------------------------------
+  # LiteLLM Proxy - Model-Agnostic LLM Gateway
+  # ----------------------------------------------------------------------------
+  litellm:
+    image: ghcr.io/berriai/litellm:main-latest
+    container_name: marea-litellm
+    restart: unless-stopped
+    ports:
+      - "4000:4000"
+    volumes:
+      - ./infra/litellm/config.yaml:/app/config.yaml:ro
+    environment:
+      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:-sk-marea-master-key-change-in-production}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
+    command: ["--config", "/app/config.yaml", "--port", "4000"]
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    networks:
+      - marea-network
+
+  # ----------------------------------------------------------------------------
+  # MAREA Backend - FastAPI Orchestration & Dual-Graph Engine
+  # ----------------------------------------------------------------------------
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: marea-backend
+    restart: unless-stopped
+    ports:
+      - "${PORT:-8000}:8000"
+    environment:
+      APP_ENV: ${APP_ENV:-development}
+      DEBUG: ${DEBUG:-true}
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-marea_admin}:${POSTGRES_PASSWORD:-marea_secure_password_change_in_production}@postgres:5432/${POSTGRES_DB:-marea}
+      QUARANTINE_DIR: /app/quarantine
+      RULES_DIR: /app/rules
+      MAX_UPLOAD_SIZE_MB: ${MAX_UPLOAD_SIZE_MB:-250}
+      LITELLM_URL: http://litellm:4000
+      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:-sk-marea-master-key-change-in-production}
+    volumes:
+      - quarantine_data:/app/quarantine
+      - ./backend/app:/app/app
+      - ./backend/rules:/app/rules:ro
+      - ./backend/tests:/app/tests:ro
+      - ./backend/pytest.ini:/app/pytest.ini:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+      litellm:
+        condition: service_started
+    networks:
+      - marea-network
+
+  # ----------------------------------------------------------------------------
+  # Headless PyGhidra Microservice
+  # ----------------------------------------------------------------------------
+  ghidra-worker:
+    build:
+      context: ./services/ghidra-worker
+      dockerfile: Dockerfile
+    container_name: marea-ghidra-worker
+    restart: unless-stopped
+    ports:
+      - "8001:8001"
+    environment:
+      QUARANTINE_DIR: /app/quarantine
+    volumes:
+      - quarantine_data:/app/quarantine
+      - ./services/ghidra-worker/app:/app/app
+    networks:
+      - marea-network
+
+volumes:
+  pgdata:
+    driver: local
+  quarantine_data:
+    driver: local
+
+networks:
+  marea-network:
+    driver: bridge

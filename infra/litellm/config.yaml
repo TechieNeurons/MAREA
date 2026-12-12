@@ -1,0 +1,92 @@
+# ==============================================================================
+# LiteLLM Proxy Configuration for MAREA
+# Multi-Model Routing: Local (Ollama/vLLM), Claude (Anthropic), Gemini (Google)
+# ==============================================================================
+
+model_list:
+  # ----------------------------------------------------------------------------
+  # Profile: Local Models (via Ollama or vLLM)
+  # ----------------------------------------------------------------------------
+  - model_name: marea-local
+    litellm_params:
+      model: ollama/llama3.3:70b
+      api_base: os.environ/OLLAMA_BASE_URL
+      temperature: 0.1
+      timeout: 180
+
+  - model_name: marea-local-fast
+    litellm_params:
+      model: ollama/qwen2.5-coder:14b
+      api_base: os.environ/OLLAMA_BASE_URL
+      temperature: 0.0
+      timeout: 90
+
+  # ----------------------------------------------------------------------------
+  # Profile: Anthropic Claude (Flagship Static Reverse Engineering & Decompilation)
+  # ----------------------------------------------------------------------------
+  - model_name: marea-claude
+    litellm_params:
+      model: anthropic/claude-3-7-sonnet-20250219
+      api_key: os.environ/ANTHROPIC_API_KEY
+      temperature: 0.1
+      max_tokens: 8192
+
+  - model_name: marea-claude-fast
+    litellm_params:
+      model: anthropic/claude-3-5-haiku-20241022
+      api_key: os.environ/ANTHROPIC_API_KEY
+      temperature: 0.0
+      max_tokens: 4096
+
+  # ----------------------------------------------------------------------------
+  # Profile: Google Gemini (High Context Window & Fast Reasoning)
+  # ----------------------------------------------------------------------------
+  - model_name: marea-gemini
+    litellm_params:
+      model: gemini/gemini-2.0-flash
+      api_key: os.environ/GEMINI_API_KEY
+      temperature: 0.1
+      max_tokens: 8192
+
+  - model_name: marea-gemini-pro
+    litellm_params:
+      model: gemini/gemini-2.5-pro
+      api_key: os.environ/GEMINI_API_KEY
+      temperature: 0.1
+      max_tokens: 8192
+
+  # ----------------------------------------------------------------------------
+  # Role-based Aliases (can be dynamically mapped per analysis profile)
+  # ----------------------------------------------------------------------------
+  - model_name: marea-role-planner
+    litellm_params:
+      model: anthropic/claude-3-7-sonnet-20250219
+      api_key: os.environ/ANTHROPIC_API_KEY
+      temperature: 0.2
+
+  - model_name: marea-role-worker
+    litellm_params:
+      model: gemini/gemini-2.0-flash
+      api_key: os.environ/GEMINI_API_KEY
+      temperature: 0.0
+
+  - model_name: marea-role-skeptic
+    litellm_params:
+      model: anthropic/claude-3-7-sonnet-20250219
+      api_key: os.environ/ANTHROPIC_API_KEY
+      temperature: 0.0
+
+  - model_name: marea-role-reporter
+    litellm_params:
+      model: anthropic/claude-3-7-sonnet-20250219
+      api_key: os.environ/ANTHROPIC_API_KEY
+      temperature: 0.1
+
+litellm_settings:
+  drop_params: true
+  set_verbose: false
+  telemetry: false
+  request_timeout: 300
+
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY

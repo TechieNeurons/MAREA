@@ -1,0 +1,138 @@
+"""
+Async PostgreSQL Database Connection and Session Management.
+"""
+
+from pathlib import Path
+from typing import AsyncGenerator
+import logging
+
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import (
+    AsyncEngine,
+    AsyncSession,
+    async_sessionmaker,
+    create_async_engine,
+)
+
+from app.config import settings
+from app.db.orm import Base
+
+logger = logging.getLogger("marea.db")
+
+# Initialize async SQLAlchemy engine with connection pool
+engine_kwargs = {
+    "echo": settings.DEBUG and settings.APP_ENV == "development",
+}
+if "sqlite" not in settings.DATABASE_URL:
+    engine_kwargs.update({
+        "pool_size": settings.DB_POOL_SIZE,
+        "max_overflow": settings.DB_MAX_OVERFLOW,
+        "pool_pre_ping": settings.DB_POOL_PRE_PING,
+    })
+
+try:
+    engine: AsyncEngine = create_async_engine(
+        settings.DATABASE_URL,
+        **engine_kwargs
+    )
+except (ModuleNotFoundError, Exception) as exc:
+    # Graceful fallback for local development or tests without PostgreSQL/asyncpg driver installed
+    if "asyncpg" in str(exc) and settings.APP_ENV in ("development", "test"):
+        logger.warning(
+            "asyncpg driver not installed on host; falling back to SQLite for local development."
+        )
+        engine: AsyncEngine = create_async_engine(
+            "sqlite+aiosqlite:///marea_dev.db",
+            echo=settings.DEBUG,
+        )
+    else:
+        raise
+
+# Async session factory
+AsyncSessionLocal = async_sessionmaker(
+    bind=engine,
+    class_=AsyncSession,
+    expire_on_commit=False,
+    autocommit=False,
+    autoflush=False,
+)
+
+
+async def get_db() -> AsyncGenerator[AsyncSession, None]:
+    """
+    FastAPI dependency that yields an active async SQLAlchemy session
+    and ensures clean rollback on error and proper closing.
+    """
+    async with AsyncSessionLocal() as session:
+        try:
+            yield session
+        except Exception:
+            await session.rollback()
+            raise
+        finally:
+            await session.close()
+
+
+async def check_db_connection() -> bool:
+    """
+    Executes a simple probe query to verify database connectivity.
+    """
+    try:
+        async with engine.connect() as conn:
+            result = await conn.execute(text("SELECT 1"))
+            return result.scalar() == 1
+    except Exception as exc:
+        logger.warning(f"Database healthcheck failed: {exc}")
+        return False
+
+
+async def init_db() -> None:
+    """
+    Initializes database schema. Uses schema.sql for PostgreSQL 16
+    and falls back to ORM metadata create_all for test databases (e.g., SQLite).
+    """
+    async with engine.begin() as conn:
+        if conn.dialect.name == "postgresql":
+            schema_file = Path(__file__).parent / "schema.sql"
+            if schema_file.exists():
+                check_query = text(
+                    "SELECT EXISTS (SELECT FROM information_schema.tables WHERE table_name = 'analyses');"
+                )
+                res = await conn.execute(check_query)
+                table_exists = res.scalar()
+
+                if not table_exists:
+                    logger.info("Running schema.sql DDL script on PostgreSQL...")
+                    raw_conn = await conn.get_raw_connection()
+                    await raw_conn.driver_connection.execute(schema_file.read_text(encoding="utf-8"))
+                    logger.info("Database schema initialized successfully.")
+                else:
+                    logger.info("Database schema already exists, verifying incremental migrations...")
+                    await conn.execute(text(
+                        "ALTER TABLE artifacts ADD COLUMN IF NOT EXISTS triage_metadata JSONB NOT NULL DEFAULT '{}'::jsonb;"
+                    ))
+                    await conn.execute(text(
+                        "CREATE INDEX IF NOT EXISTS idx_artifacts_triage_metadata_gin ON artifacts USING gin (triage_metadata);"
+                    ))
+                    await conn.execute(text(
+                        """
+                        DO $$
+                        BEGIN
+                            ALTER TABLE analyses DROP CONSTRAINT IF EXISTS chk_analysis_status;
+                            ALTER TABLE analyses ADD CONSTRAINT chk_analysis_status CHECK (
+                                status IN ('PENDING_TRIAGE', 'TRIAGING', 'READY_FOR_AGENTS', 'ANALYZING', 'VERIFYING', 'REPORTING', 'COMPLETED', 'FAILED')
+                            );
+                        EXCEPTION
+                            WHEN OTHERS THEN
+                                NULL;
+                        END $$;
+                        """
+                    ))
+                    logger.info("Database schema migrations verified.")
+            else:
+                await conn.run_sync(Base.metadata.create_all)
+        else:
+            # Testing or fallback engine (e.g., SQLite)
+            logger.info("Initializing tables via ORM metadata...")
+            await conn.run_sync(Base.metadata.create_all)
+            logger.info("ORM metadata tables created successfully.")

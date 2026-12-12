@@ -1,0 +1,3 @@
+"""
+MAREA Backend Test Suite.
+"""

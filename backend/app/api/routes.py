@@ -1,0 +1,516 @@
+"""
+FastAPI Routes for MAREA Ingestion, Dual-Graph Exploration, and Health.
+"""
+
+from __future__ import annotations
+
+import logging
+from typing import Dict, List, Optional
+from uuid import UUID
+
+from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, Query, UploadFile, status
+from fastapi.responses import FileResponse
+from sqlalchemy import desc, func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
+
+from app.config import settings
+from app.db.database import check_db_connection, get_db
+from app.db.models import (
+    AnalysisCreateResponse,
+    AnalysisDetailResponse,
+    AnalysisStatus,
+    AnalysisTriageResponse,
+    ArtifactTriageSummary,
+    ArtifactTreeNode,
+    DualGraphSummary,
+    EvidenceAnchor,
+    HealthCheckResponse,
+    KnowledgeEdgeRead,
+    KnowledgeNodeRead,
+    LLMProfile,
+    ReportRead,
+    VerdictEnum,
+)
+from app.db.orm import (
+    AnalysisModel,
+    ArtifactModel,
+    GhidraAnnotationModel,
+    KnowledgeEdgeModel,
+    KnowledgeNodeModel,
+    ReportModel,
+)
+from app.services.quarantine import quarantine_service
+from app.services.task_runner import task_runner
+
+logger = logging.getLogger("marea.api")
+
+router = APIRouter()
+
+
+# ==============================================================================
+# 1. System Health Endpoint
+# ==============================================================================
+
+@router.get(
+    "/health",
+    response_model=HealthCheckResponse,
+    tags=["System"],
+    summary="Probe system database and quarantine storage health",
+)
+async def health_check():
+    """
+    Validates end-to-end operational readiness:
+    - PostgreSQL 16 connectivity (executes probe SELECT 1)
+    - Quarantine directory permissions and writeability
+    """
+    db_ok = await check_db_connection()
+    quarantine_ok = quarantine_service.check_health()
+
+    is_healthy = db_ok and quarantine_ok
+    status_str = "healthy" if is_healthy else "degraded"
+
+    return HealthCheckResponse(
+        status=status_str,
+        database_connected=db_ok,
+        quarantine_storage_ok=quarantine_ok,
+        version="1.0.0",
+    )
+
+
+# ==============================================================================
+# 2. Analysis Ingestion Pipeline
+# ==============================================================================
+
+@router.post(
+    "/api/v1/analyses",
+    response_model=AnalysisCreateResponse,
+    status_code=status.HTTP_201_CREATED,
+    tags=["Analyses"],
+    summary="Ingest suspicious sample into quarantine and initialize Dual-Graph analysis",
+)
+async def create_analysis(
+    background_tasks: BackgroundTasks,
+    file: UploadFile = File(..., description="Malware sample or payload to be analyzed"),
+    llm_profile: LLMProfile = Form(
+        default=LLMProfile.LOCAL,
+        description="LLM routing profile (local, claude, gemini)",
+    ),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Secure Ingestion Endpoint:
+    1. Streams binary in 64KB chunks directly into isolated quarantine storage.
+    2. Concurrently computes cryptographic hashes (SHA-256 and MD5).
+    3. Renames the binary to its content-addressable SHA-256 hash.
+    4. Creates the master Analysis tracking record in PostgreSQL (`PENDING_TRIAGE`).
+    5. Creates root Artifact #0 in the Artifact Graph.
+    6. Automatically schedules deterministic background triage.
+    7. Returns analysis tracking metadata.
+    """
+    logger.info(f"Received sample submission: filename='{file.filename}', profile='{llm_profile}'")
+
+    # 1. Stream sample to quarantine storage
+    quarantine_res = await quarantine_service.stream_and_quarantine(file)
+
+    try:
+        # 2. Check if an active analysis with this exact sample already exists
+        stmt_existing = select(AnalysisModel).where(
+            AnalysisModel.sample_sha256 == quarantine_res.sha256
+        ).order_by(desc(AnalysisModel.created_at))
+        result_existing = await db.execute(stmt_existing)
+        existing_analysis = result_existing.scalars().first()
+
+        # Create new analysis instance
+        analysis = AnalysisModel(
+            status=AnalysisStatus.PENDING_TRIAGE.value,
+            llm_profile=llm_profile.value,
+            verdict=VerdictEnum.PENDING.value,
+            sample_name=quarantine_res.original_filename,
+            sample_sha256=quarantine_res.sha256,
+        )
+        db.add(analysis)
+        await db.flush()  # Generates analysis.id
+
+        # 3. Create Root Artifact #0 Node
+        root_artifact = ArtifactModel(
+            analysis_id=analysis.id,
+            artifact_index=0,
+            parent_artifact_id=None,
+            edge_type="ROOT",
+            sha256=quarantine_res.sha256,
+            md5=quarantine_res.md5,
+            size_bytes=quarantine_res.size_bytes,
+            mime_type=quarantine_res.mime_type,
+            file_type=quarantine_res.file_type,
+            storage_path=quarantine_res.storage_path,
+            metadata_json=quarantine_res.metadata,
+            triage_metadata={},
+        )
+        db.add(root_artifact)
+        await db.flush()  # Generates root_artifact.id
+
+        await db.commit()
+        await db.refresh(analysis)
+
+        # 4. Trigger deterministic static triage pipeline in background
+        background_tasks.add_task(task_runner.run_triage_task, analysis.id)
+
+        logger.info(
+            f"Successfully ingested analysis={analysis.id}, root_artifact={root_artifact.id}, "
+            f"sha256={quarantine_res.sha256}. Queued deterministic triage."
+        )
+
+        return AnalysisCreateResponse(
+            analysis_id=analysis.id,
+            status=AnalysisStatus(analysis.status),
+            llm_profile=LLMProfile(analysis.llm_profile),
+            sample_name=analysis.sample_name,
+            sample_sha256=analysis.sample_sha256,
+            root_artifact_id=root_artifact.id,
+            created_at=analysis.created_at,
+        )
+
+    except Exception as exc:
+        await db.rollback()
+        logger.error(f"Failed to record analysis in database: {exc}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to persist analysis in database: {str(exc)}",
+        )
+
+
+# ==============================================================================
+# 3. Query Analysis & Dual-Graph State
+# ==============================================================================
+
+def build_artifact_tree(artifacts: List[ArtifactModel]) -> List[ArtifactTreeNode]:
+    """
+    Constructs a tree representation of artifact lineage from flat DB records.
+    """
+    node_map: Dict[UUID, ArtifactTreeNode] = {}
+    for art in artifacts:
+        node_map[art.id] = ArtifactTreeNode(
+            id=art.id,
+            artifact_index=art.artifact_index,
+            parent_artifact_id=art.parent_artifact_id,
+            edge_type=art.edge_type,
+            sha256=art.sha256,
+            size_bytes=art.size_bytes,
+            mime_type=art.mime_type,
+            file_type=art.file_type,
+            triage_metadata=art.triage_metadata or {},
+            created_at=art.created_at,
+            children=[],
+        )
+
+    root_nodes: List[ArtifactTreeNode] = []
+    for art in artifacts:
+        current_node = node_map[art.id]
+        if art.parent_artifact_id and art.parent_artifact_id in node_map:
+            node_map[art.parent_artifact_id].children.append(current_node)
+        else:
+            root_nodes.append(current_node)
+
+    return root_nodes
+
+
+@router.get(
+    "/api/v1/analyses/{analysis_id}",
+    response_model=AnalysisDetailResponse,
+    tags=["Analyses"],
+    summary="Get comprehensive analysis status and Dual-Graph state",
+)
+async def get_analysis(
+    analysis_id: UUID,
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Retrieves the complete state of an analysis session:
+    - High-level verdict, confidence, and lifecycle status.
+    - Full Artifact Graph lineage tree (root sample down to decoded children).
+    - Knowledge Graph nodes with unforgeable evidence anchors.
+    - Knowledge Graph typed relationships (calls, decrypts, etc.).
+    - Synthesis report (if completed).
+    """
+    stmt = (
+        select(AnalysisModel)
+        .where(AnalysisModel.id == analysis_id)
+        .options(
+            selectinload(AnalysisModel.artifacts),
+            selectinload(AnalysisModel.knowledge_nodes),
+            selectinload(AnalysisModel.knowledge_edges),
+            selectinload(AnalysisModel.ghidra_annotations),
+            selectinload(AnalysisModel.report),
+        )
+    )
+    result = await db.execute(stmt)
+    analysis = result.scalars().first()
+
+    if not analysis:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Analysis with ID '{analysis_id}' was not found.",
+        )
+
+    # Build artifact hierarchy tree
+    artifact_tree = build_artifact_tree(analysis.artifacts)
+
+    # Format knowledge nodes ensuring evidence anchor conforms to schema
+    knowledge_nodes_out: List[KnowledgeNodeRead] = []
+    for kn in analysis.knowledge_nodes:
+        ev_data = kn.evidence or {}
+        evidence_anchor = EvidenceAnchor(
+            artifact_id=ev_data.get("artifact_id", analysis.artifacts[0].id if analysis.artifacts else analysis.id),
+            address_or_offset=str(ev_data.get("address_or_offset", "0x0")),
+            snippet=str(ev_data.get("snippet", "")),
+            description=ev_data.get("description"),
+        )
+        knowledge_nodes_out.append(
+            KnowledgeNodeRead(
+                id=kn.id,
+                analysis_id=kn.analysis_id,
+                node_type=kn.node_type,
+                label=kn.label,
+                properties=kn.properties,
+                evidence=evidence_anchor,
+                created_at=kn.created_at,
+            )
+        )
+
+    # Format knowledge edges
+    knowledge_edges_out = [
+        KnowledgeEdgeRead(
+            id=ke.id,
+            analysis_id=ke.analysis_id,
+            source_node_id=ke.source_node_id,
+            target_node_id=ke.target_node_id,
+            edge_type=ke.edge_type,
+            properties=ke.properties,
+            created_at=ke.created_at,
+        )
+        for ke in analysis.knowledge_edges
+    ]
+
+    # Summary metrics
+    summary = DualGraphSummary(
+        total_artifacts=len(analysis.artifacts),
+        total_knowledge_nodes=len(analysis.knowledge_nodes),
+        total_knowledge_edges=len(analysis.knowledge_edges),
+        total_annotations=len(analysis.ghidra_annotations),
+    )
+
+    # Report if present
+    report_out: Optional[ReportRead] = None
+    if analysis.report:
+        report_out = ReportRead.model_validate(analysis.report)
+
+    return AnalysisDetailResponse(
+        id=analysis.id,
+        status=AnalysisStatus(analysis.status),
+        llm_profile=LLMProfile(analysis.llm_profile),
+        verdict=VerdictEnum(analysis.verdict),
+        confidence_score=float(analysis.confidence_score) if analysis.confidence_score is not None else None,
+        sample_name=analysis.sample_name,
+        sample_sha256=analysis.sample_sha256,
+        created_at=analysis.created_at,
+        updated_at=analysis.updated_at,
+        summary=summary,
+        artifact_tree=artifact_tree,
+        knowledge_nodes=knowledge_nodes_out,
+        knowledge_edges=knowledge_edges_out,
+        report=report_out,
+    )
+
+
+@router.get(
+    "/api/v1/analyses/{analysis_id}/triage",
+    response_model=AnalysisTriageResponse,
+    tags=["Analyses"],
+    summary="Get full deterministic triage report across all artifacts in the analysis",
+)
+async def get_analysis_triage(
+    analysis_id: UUID,
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Returns full deterministic static analysis results for all artifacts in the analysis session:
+    - Current analysis lifecycle status and verdict.
+    - Full list of artifacts with their format, entropy, YARA matches, and child payload extractions.
+    - Grounded Knowledge Graph nodes with exact EvidenceAnchors.
+    """
+    stmt = (
+        select(AnalysisModel)
+        .where(AnalysisModel.id == analysis_id)
+        .options(
+            selectinload(AnalysisModel.artifacts),
+            selectinload(AnalysisModel.knowledge_nodes),
+            selectinload(AnalysisModel.knowledge_edges),
+        )
+    )
+    result = await db.execute(stmt)
+    analysis = result.scalars().first()
+
+    if not analysis:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Analysis with ID '{analysis_id}' was not found.",
+        )
+
+    artifacts_out: List[ArtifactTriageSummary] = []
+    for art in sorted(analysis.artifacts, key=lambda a: a.artifact_index):
+        artifacts_out.append(
+            ArtifactTriageSummary(
+                id=art.id,
+                artifact_index=art.artifact_index,
+                parent_artifact_id=art.parent_artifact_id,
+                edge_type=art.edge_type,
+                sha256=art.sha256,
+                md5=art.md5,
+                size_bytes=art.size_bytes,
+                mime_type=art.mime_type,
+                file_type=art.file_type,
+                storage_path=art.storage_path,
+                triage_metadata=art.triage_metadata or {},
+                created_at=art.created_at,
+            )
+        )
+
+    knowledge_nodes_out: List[KnowledgeNodeRead] = []
+    for kn in analysis.knowledge_nodes:
+        ev_data = kn.evidence or {}
+        evidence_anchor = EvidenceAnchor(
+            artifact_id=ev_data.get("artifact_id", analysis.artifacts[0].id if analysis.artifacts else analysis.id),
+            address_or_offset=str(ev_data.get("address_or_offset", "0x0")),
+            snippet=str(ev_data.get("snippet", "")),
+            description=ev_data.get("description"),
+        )
+        knowledge_nodes_out.append(
+            KnowledgeNodeRead(
+                id=kn.id,
+                analysis_id=kn.analysis_id,
+                node_type=kn.node_type,
+                label=kn.label,
+                properties=kn.properties,
+                evidence=evidence_anchor,
+                created_at=kn.created_at,
+            )
+        )
+
+    knowledge_edges_out: List[KnowledgeEdgeRead] = [
+        KnowledgeEdgeRead(
+            id=ke.id,
+            analysis_id=ke.analysis_id,
+            source_node_id=ke.source_node_id,
+            target_node_id=ke.target_node_id,
+            edge_type=ke.edge_type,
+            properties=ke.properties,
+            created_at=ke.created_at,
+        )
+        for ke in analysis.knowledge_edges
+    ]
+
+    return AnalysisTriageResponse(
+        analysis_id=analysis.id,
+        status=AnalysisStatus(analysis.status),
+        verdict=VerdictEnum(analysis.verdict),
+        sample_name=analysis.sample_name,
+        sample_sha256=analysis.sample_sha256,
+        created_at=analysis.created_at,
+        updated_at=analysis.updated_at,
+        total_artifacts=len(artifacts_out),
+        artifacts=artifacts_out,
+        knowledge_nodes=knowledge_nodes_out,
+        knowledge_edges=knowledge_edges_out,
+    )
+
+
+# ==============================================================================
+# 4. List Analyses Endpoint
+# ==============================================================================
+
+@router.get(
+    "/api/v1/analyses",
+    response_model=List[AnalysisCreateResponse],
+    tags=["Analyses"],
+    summary="List recent malware analysis sessions",
+)
+async def list_analyses(
+    limit: int = Query(default=20, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Returns a paginated list of recent analyses.
+    """
+    stmt = (
+        select(AnalysisModel)
+        .options(selectinload(AnalysisModel.artifacts))
+        .order_by(desc(AnalysisModel.created_at))
+        .offset(offset)
+        .limit(limit)
+    )
+    result = await db.execute(stmt)
+    analyses = result.scalars().all()
+
+    items = []
+    for a in analyses:
+        root_art_id = a.artifacts[0].id if a.artifacts else a.id
+        items.append(
+            AnalysisCreateResponse(
+                analysis_id=a.id,
+                status=AnalysisStatus(a.status),
+                llm_profile=LLMProfile(a.llm_profile),
+                sample_name=a.sample_name,
+                sample_sha256=a.sample_sha256,
+                root_artifact_id=root_art_id,
+                created_at=a.created_at,
+            )
+        )
+    return items
+
+
+# ==============================================================================
+# 5. Ghidra GZF Export Endpoint
+# ==============================================================================
+
+@router.get(
+    "/api/v1/analyses/{analysis_id}/artifacts/{artifact_id}/ghidra-gzf",
+    tags=["Analyses"],
+    summary="Download Ghidra .gzf export for an artifact",
+)
+async def download_ghidra_gzf(
+    analysis_id: UUID,
+    artifact_id: UUID,
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Returns the portable .gzf archive for the artifact if it has been exported.
+    """
+    stmt = select(ArtifactModel).where(
+        ArtifactModel.id == artifact_id, 
+        ArtifactModel.analysis_id == analysis_id
+    )
+    result = await db.execute(stmt)
+    artifact = result.scalars().first()
+    
+    if not artifact:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Artifact not found in this analysis"
+        )
+        
+    exports_dir = quarantine_service.storage_dir / "exports"
+    gzf_path = exports_dir / f"{analysis_id}_{artifact.artifact_index}.gzf"
+    
+    if not gzf_path.exists():
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Ghidra .gzf export not found for this artifact. Ensure 'annotate-and-export' was called."
+        )
+        
+    return FileResponse(
+        path=gzf_path,
+        media_type="application/octet-stream",
+        filename=f"{artifact.sha256[:8]}_{artifact.artifact_index}.gzf"
+    )
