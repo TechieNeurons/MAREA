@@ -594,3 +594,41 @@ async def get_analysis_report(
         
     return report
 
+@router.get(
+    "/api/v1/analyses/{analysis_id}/report.pdf",
+    tags=["Analyses"],
+    summary="Download the final synthesized report as a PDF",
+)
+async def download_analysis_report_pdf(
+    analysis_id: UUID,
+    db: AsyncSession = Depends(get_db),
+):
+    stmt_report = select(ReportModel).where(ReportModel.analysis_id == analysis_id)
+    res_report = await db.execute(stmt_report)
+    report = res_report.scalars().first()
+    
+    if not report:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Report not generated yet."
+        )
+
+    stmt_analysis = (
+        select(AnalysisModel)
+        .where(AnalysisModel.id == analysis_id)
+        .options(selectinload(AnalysisModel.knowledge_nodes))
+    )
+    res_analysis = await db.execute(stmt_analysis)
+    analysis = res_analysis.scalars().first()
+
+    from app.export.pdf_generator import generate_report_pdf
+    pdf_buffer = generate_report_pdf(analysis, report)
+    
+    return StreamingResponse(
+        pdf_buffer,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": f'attachment; filename="MAREA_Report_{analysis.sample_sha256[:8]}.pdf"'
+        }
+    )
+

@@ -310,7 +310,8 @@ async def run_orchestrator(analysis_id: UUID, db: AsyncSession) -> None:
         res_ann = await db.execute(stmt_ann)
         pending_annotations = res_ann.scalars().all()
 
-        if pending_annotations and root_artifact_id:
+        is_pe_or_elf = root_artifact and root_artifact.file_type and ("PE" in root_artifact.file_type or "ELF" in root_artifact.file_type)
+        if root_artifact_id and (pending_annotations or is_pe_or_elf):
             formatted_annotations = [
                 {
                     "type": a.annotation_type,
@@ -489,7 +490,7 @@ async def _execute_ghidra_worker(
 
                 elif name == "list_functions":
                     res = await ghidra_bridge.list_functions(analysis_id, artifact_id)
-                    tool_results.append({"tool": name, "count": len(res)})
+                    tool_results.append({"tool": name, "functions": res[:100]})
 
                 elif name == "add_knowledge_node":
                     node_type = args.get("node_type", KnowledgeNodeType.CAPABILITY.value)

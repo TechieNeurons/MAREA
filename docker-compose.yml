@@ -99,6 +99,22 @@ services:
     networks:
       - marea-network
 
+  # ----------------------------------------------------------------------------
+  # Next.js Web Interface
+  # ----------------------------------------------------------------------------
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: marea-frontend
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      - NEXT_PUBLIC_API_URL=http://localhost:8000
+    networks:
+      - marea-network
+
 volumes:
   pgdata:
     driver: local

@@ -27,6 +27,9 @@ Autonomous multi-agent static malware analysis platform powered by a Dual-Graph 
 5. **Ghidra Read/Write & `.gzf` Export**:
    - Headless PyGhidra worker decompiles C code, resolves references, renames obfuscated functions and globals, retypes pointers, adds `PLATE_COMMENT` and `EOL_COMMENT` annotations, and packages an annotated Ghidra Zip File (`.gzf`) for human reverse engineers.
 
+6. **Interactive Web Interface & Reporting**:
+   - Next.js 15 UI on `localhost:3000` provides an interactive Dual-Graph viewer, live SSE agent console, and one-click PDF export via WeasyPrint.
+
 ---
 
 ## 📁 Repository Structure

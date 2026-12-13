@@ -91,11 +91,26 @@ def list_functions(req: FunctionListRequest):
                     "is_thunk": f.isThunk(),
                     "size": f.getBody().getNumAddresses()
                 })
+        
+        funcs.sort(key=lambda x: (x["is_thunk"], x["address"]))
     except Exception as e:
         logger.error(f"Error listing functions: {e}")
         raise HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, str(e))
         
     return {"functions": funcs[:100]} # Limit to 100 for brevity
+
+def get_address_from_string(program, addr_str: str):
+    try:
+        if addr_str.startswith("0x") or all(c in "0123456789abcdefABCDEF" for c in addr_str):
+            return program.getAddressFactory().getAddress(addr_str)
+    except Exception:
+        pass
+    
+    # Try symbol table
+    symbols = program.getSymbolTable().getSymbols(addr_str)
+    for s in symbols:
+        return s.getAddress()
+    return None
 
 @router.post("/decompile")
 def decompile_function(req: DecompileRequest):
@@ -106,7 +121,10 @@ def decompile_function(req: DecompileRequest):
     try:
         with pyghidra.open_program(str(file_path)) as flat_api:
             program = flat_api.getCurrentProgram()
-            addr = program.getAddressFactory().getAddress(req.address)
+            addr = get_address_from_string(program, req.address)
+            if not addr:
+                raise HTTPException(status.HTTP_404_NOT_FOUND, f"Could not resolve address or symbol {req.address}")
+            
             fm = program.getFunctionManager()
             func = fm.getFunctionAt(addr)
             if not func:
@@ -129,6 +147,8 @@ def decompile_function(req: DecompileRequest):
                 "name": func.getName(),
                 "c_code": c_code
             }
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Error decompiling: {e}")
         raise HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, str(e))
@@ -142,7 +162,9 @@ def get_xrefs(req: XrefsRequest):
     try:
         with pyghidra.open_program(str(file_path)) as flat_api:
             program = flat_api.getCurrentProgram()
-            addr = program.getAddressFactory().getAddress(req.address)
+            addr = get_address_from_string(program, req.address)
+            if not addr:
+                raise HTTPException(status.HTTP_404_NOT_FOUND, f"Could not resolve address or symbol {req.address}")
             
             rm = program.getReferenceManager()
             
