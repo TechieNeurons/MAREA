@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Union
 from uuid import UUID
 
 from sqlalchemy import select
@@ -49,7 +49,122 @@ from app.workers.python_sandbox import PythonSandboxWorker
 
 logger = logging.getLogger("marea.agents.orchestrator")
 
-MAX_PLANNER_TURNS = 12
+MAX_PLANNER_TURNS = 6
+
+
+def format_triage_summary(artifact: Optional[ArtifactModel]) -> Dict[str, Any]:
+    """Extracts a structured, human-and-LLM-readable summary of deterministic static triage metadata."""
+    if not artifact or not artifact.triage_metadata:
+        return {}
+    tm = artifact.triage_metadata
+    fmt = tm.get("format", artifact.file_type)
+    fd = tm.get("format_details", {})
+
+    sections = []
+    for s in fd.get("sections", []):
+        sections.append({
+            "name": s.get("name"),
+            "virtual_address": s.get("virtual_address"),
+            "virtual_size": s.get("virtual_size"),
+            "raw_offset": s.get("raw_offset"),
+            "raw_size": s.get("raw_size"),
+            "entropy": s.get("entropy"),
+            "is_executable": s.get("is_executable"),
+            "is_writable": s.get("is_writable"),
+        })
+
+    imports_summary = {}
+    for imp in fd.get("imports", []):
+        dll = imp.get("dll", "")
+        funcs = [f.get("name") for f in imp.get("functions", []) if f.get("name")]
+        if dll:
+            imports_summary[dll] = funcs[:25]
+
+    headers = fd.get("headers", {})
+    opt_hdr = headers.get("optional_header", {})
+
+    return {
+        "file_format": fmt,
+        "overall_entropy": tm.get("overall_entropy", 0.0),
+        "is_high_entropy": tm.get("is_high_entropy", False),
+        "entry_point": opt_hdr.get("entry_point") or opt_hdr.get("address_of_entry_point"),
+        "image_base": opt_hdr.get("image_base"),
+        "subsystem": opt_hdr.get("subsystem"),
+        "sections": sections,
+        "imports": imports_summary,
+        "iocs": tm.get("iocs", {}),
+        "yara_matches": tm.get("yara_matches", []),
+        "capa_capabilities": tm.get("capa_capabilities", []),
+    }
+
+
+def resolve_slice_offset(arg_offset: Any, target: str, triage_summary: Dict[str, Any]) -> int:
+    """Translates either a raw hex/dec offset or a virtual address into a physical file offset."""
+    val_str = str(arg_offset if arg_offset is not None and str(arg_offset).strip() not in ("0", "") else target).strip()
+    if ":" in val_str:
+        val_str = val_str.split(":", 1)[1].strip()
+
+    try:
+        val = int(val_str, 0)
+    except ValueError:
+        val = 0
+
+    image_base = 0
+    raw_ib = triage_summary.get("image_base")
+    if raw_ib:
+        try:
+            image_base = int(str(raw_ib), 0)
+        except ValueError:
+            image_base = 0
+
+    if image_base and val >= image_base:
+        rva = val - image_base
+        for sec in triage_summary.get("sections", []):
+            try:
+                va = int(str(sec.get("virtual_address", 0)), 0)
+                vsize = int(str(sec.get("virtual_size", 0)), 0)
+                raw_off = int(str(sec.get("raw_offset", 0)), 0)
+                if va <= rva < va + max(vsize, 4096):
+                    file_offset = raw_off + (rva - va)
+                    logger.info(f"Translated virtual address {hex(val)} (RVA {hex(rva)}) to file offset {hex(file_offset)}")
+                    return file_offset
+            except Exception:
+                continue
+
+    return val
+
+
+def select_primary_target_artifact(artifacts: List[ArtifactModel]) -> Optional[ArtifactModel]:
+    """
+    Selects the primary target artifact for reverse engineering and decompilation.
+    When ROOT is an archive (e.g. ZIP), targets the first executable child artifact (PE or ELF).
+    """
+    if not artifacts:
+        return None
+
+    root = artifacts[0]
+    root_type = f"{root.file_type or ''} {root.mime_type or ''} {(root.triage_metadata or {}).get('format', '')}".upper()
+    is_root_archive = any(t in root_type for t in ("ZIP", "ARCHIVE", "TAR", "7Z", "COMPRESSED"))
+
+    if is_root_archive:
+        for art in artifacts:
+            if art.id == root.id:
+                continue
+            art_type = f"{art.file_type or ''} {art.mime_type or ''} {(art.triage_metadata or {}).get('format', '')}".upper()
+            if any(t in art_type for t in ("PE", "ELF", "DOSEXEC", "EXECUTABLE")):
+                return art
+
+    # Check if root itself is PE or ELF
+    if any(t in root_type for t in ("PE", "ELF", "DOSEXEC", "EXECUTABLE")):
+        return root
+
+    # Search all artifacts for PE/ELF
+    for art in artifacts:
+        art_type = f"{art.file_type or ''} {art.mime_type or ''} {(art.triage_metadata or {}).get('format', '')}".upper()
+        if any(t in art_type for t in ("PE", "ELF", "DOSEXEC", "EXECUTABLE")):
+            return art
+
+    return root
 
 
 async def run_orchestrator(analysis_id: UUID, db: AsyncSession) -> None:
@@ -95,24 +210,21 @@ async def run_orchestrator(analysis_id: UUID, db: AsyncSession) -> None:
         {"status": AnalysisStatus.ANALYZING.value, "analysis_id": analysis_id_str},
     )
 
-    root_artifact = analysis.artifacts[0] if analysis.artifacts else None
-    root_artifact_id = root_artifact.id if root_artifact else analysis.id
+    target_artifact = select_primary_target_artifact(analysis.artifacts)
+    target_artifact_id = target_artifact.id if target_artifact else analysis.id
 
     ghidra_bridge = GhidraBridge(db=db)
     sandbox_worker = PythonSandboxWorker(db=db)
 
     try:
-        # Build initial graph summary for Planner
-        triage_meta = root_artifact.triage_metadata if root_artifact and root_artifact.triage_metadata else {}
+        triage_summary = format_triage_summary(target_artifact)
         graph_summary = {
             "sample_name": analysis.sample_name,
             "sample_sha256": analysis.sample_sha256,
             "artifacts_count": len(analysis.artifacts),
-            "file_type": root_artifact.file_type if root_artifact else "unknown",
-            "size_bytes": root_artifact.size_bytes if root_artifact else 0,
-            "entropy": triage_meta.get("entropy", {}),
-            "yara_matches": triage_meta.get("yara_matches", []),
-            "triage_summary": triage_meta.get("summary", {}),
+            "file_type": target_artifact.file_type if target_artifact else "unknown",
+            "size_bytes": target_artifact.size_bytes if target_artifact else 0,
+            "deterministic_triage": triage_summary,
             "existing_knowledge_nodes": [
                 {"id": str(n.id), "type": n.node_type, "label": n.label}
                 for n in analysis.knowledge_nodes
@@ -124,7 +236,7 @@ async def run_orchestrator(analysis_id: UUID, db: AsyncSession) -> None:
             {
                 "role": "user",
                 "content": (
-                    f"Initial static triage metadata and Dual-Graph state:\n"
+                    f"Comprehensive Deterministic Triage Metadata and Dual-Graph State:\n"
                     f"{json.dumps(graph_summary, indent=2)}\n\n"
                     f"Begin bottom-up static reverse engineering. Focus on dynamic API resolution, "
                     f"encrypted/obfuscated strings, and high-entropy code sections."
@@ -185,7 +297,6 @@ async def run_orchestrator(analysis_id: UUID, db: AsyncSession) -> None:
                 agent_name = task.get("agent", "")
                 instruction = task.get("instruction", "")
                 target = str(task.get("target", ""))
-                params = task.get("parameters", {})
 
                 await sse_manager.publish(
                     analysis_id_str,
@@ -196,24 +307,26 @@ async def run_orchestrator(analysis_id: UUID, db: AsyncSession) -> None:
                 if agent_name == "GhidraWorker":
                     worker_res = await _execute_ghidra_worker(
                         analysis_id=analysis_id,
-                        artifact_id=root_artifact_id,
+                        artifact_id=target_artifact_id,
                         instruction=instruction,
                         target=target,
                         profile=profile,
                         ghidra_bridge=ghidra_bridge,
                         db=db,
+                        triage_summary=triage_summary,
                     )
                     task_results.append({"agent": agent_name, "target": target, "result": worker_res})
 
                 elif agent_name == "TransformWorker":
                     worker_res = await _execute_transform_worker(
                         analysis_id=analysis_id,
-                        artifact_id=root_artifact_id,
+                        artifact_id=target_artifact_id,
                         instruction=instruction,
                         target=target,
                         profile=profile,
                         sandbox_worker=sandbox_worker,
                         db=db,
+                        triage_summary=triage_summary,
                     )
                     task_results.append({"agent": agent_name, "target": target, "result": worker_res})
 
@@ -238,6 +351,7 @@ async def run_orchestrator(analysis_id: UUID, db: AsyncSession) -> None:
         findings_for_skeptic = {
             "sample_name": analysis.sample_name,
             "sample_sha256": analysis.sample_sha256,
+            "deterministic_triage": triage_summary,
             "knowledge_nodes": [
                 {
                     "type": kn.node_type,
@@ -310,8 +424,11 @@ async def run_orchestrator(analysis_id: UUID, db: AsyncSession) -> None:
         res_ann = await db.execute(stmt_ann)
         pending_annotations = res_ann.scalars().all()
 
-        is_pe_or_elf = root_artifact and root_artifact.file_type and ("PE" in root_artifact.file_type or "ELF" in root_artifact.file_type)
-        if root_artifact_id and (pending_annotations or is_pe_or_elf):
+        is_pe_or_elf = target_artifact and (
+            any(t in (target_artifact.file_type or "").upper() for t in ("PE", "ELF", "DOSEXEC", "EXECUTABLE"))
+            or any(t in ((target_artifact.triage_metadata or {}).get("format") or "").upper() for t in ("PE", "ELF"))
+        )
+        if target_artifact_id and (pending_annotations or is_pe_or_elf):
             formatted_annotations = [
                 {
                     "type": a.annotation_type,
@@ -326,7 +443,7 @@ async def run_orchestrator(analysis_id: UUID, db: AsyncSession) -> None:
             try:
                 export_res = await ghidra_bridge.annotate_and_export(
                     analysis_id=analysis_id,
-                    artifact_id=root_artifact_id,
+                    artifact_id=target_artifact_id,
                     annotations=formatted_annotations,
                 )
                 gzf_path = export_res.get("gzf_path")
@@ -355,11 +472,12 @@ async def run_orchestrator(analysis_id: UUID, db: AsyncSession) -> None:
             {
                 "role": "user",
                 "content": (
-                    f"Synthesize the verified findings and Skeptic evaluation into a structured report:\n"
+                    f"Synthesize the verified findings, deterministic triage, and Skeptic evaluation into a structured report:\n"
                     f"Sample: {analysis.sample_name} (SHA256: {analysis.sample_sha256})\n"
                     f"Final Verdict: {verdict_enum.value} (Confidence: {confidence})\n"
-                    f"Skeptic Critique: {json.dumps(skeptic_critique, indent=2)}\n"
-                    f"Knowledge Nodes: {json.dumps(findings_for_skeptic['knowledge_nodes'], indent=2)}\n\n"
+                    f"Deterministic Triage:\n{json.dumps(triage_summary, indent=2)}\n"
+                    f"Skeptic Critique:\n{json.dumps(skeptic_critique, indent=2)}\n"
+                    f"Knowledge Nodes:\n{json.dumps(findings_for_skeptic['knowledge_nodes'], indent=2)}\n\n"
                     f"Generate a valid Mermaid.js diagram illustrating control flow or payload unpacking, "
                     f"along with executive summary, MITRE ATT&CK techniques, and deduplicated IOCs."
                 ),
@@ -444,53 +562,118 @@ async def _execute_ghidra_worker(
     profile: Union[LLMProfile, str],
     ghidra_bridge: GhidraBridge,
     db: AsyncSession,
+    triage_summary: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Handles tool calls and reasoning for GhidraWorker."""
-    worker_messages = [
+    """Handles multi-step tool calls and reasoning for GhidraWorker (up to 4 tool steps per task)."""
+    worker_messages: List[Dict[str, Any]] = [
         {"role": "system", "content": GHIDRA_WORKER_SYSTEM_PROMPT},
-        {"role": "user", "content": f"Task: {instruction}\nTarget: {target}"},
+        {
+            "role": "user",
+            "content": (
+                f"Task: {instruction}\nTarget: {target}\n"
+                f"Deterministic Triage Context:\n{json.dumps(triage_summary or {}, indent=2)}\n\n"
+                f"Execute the necessary tools. When you decompile a function or inspect memory, "
+                f"analyze the code immediately and call add_knowledge_node and add_annotation to record discoveries."
+            ),
+        },
     ]
 
-    try:
-        response = await call_llm(
-            profile=profile,
-            role="worker",
-            messages=worker_messages,
-            tools=GHIDRA_TOOLS,
-        )
-    except Exception as e:
-        logger.warning(f"GhidraWorker call failed: {e}")
-        return {"status": "error", "error": str(e)}
-
+    max_steps = 4
     tool_results: List[Dict[str, Any]] = []
+    final_content = ""
 
-    if isinstance(response, LLMMessage) and response.tool_calls:
+    for step in range(max_steps):
+        try:
+            response = await call_llm(
+                profile=profile,
+                role="worker",
+                messages=worker_messages,
+                tools=GHIDRA_TOOLS,
+            )
+        except Exception as e:
+            logger.warning(f"GhidraWorker call failed at step {step}: {e}")
+            break
+
+        if not isinstance(response, LLMMessage) or not response.tool_calls:
+            final_content = response.content if isinstance(response, LLMMessage) else str(response)
+            break
+
+        # Record assistant tool call turn in messages
+        worker_messages.append(response.to_dict())
+
+        step_had_tool = False
         for tc in response.tool_calls:
             func = tc.get("function", {})
             name = func.get("name")
             args_raw = func.get("arguments", "{}")
             args = json.loads(args_raw) if isinstance(args_raw, str) else (args_raw or {})
+            call_id = tc.get("id") or f"call_{step}_{name}"
+            step_had_tool = True
+            tool_output_str = ""
 
             try:
                 if name == "decompile_function":
                     addr = args.get("address_or_name", target)
                     res = await ghidra_bridge.decompile(analysis_id, artifact_id, addr)
-                    tool_results.append({"tool": name, "output": res.get("decompiled_c", "")[:500]})
+                    c_code = res.get("decompiled_c") or res.get("c_code", "")
+                    tool_output_str = c_code[:2000] if c_code else "Decompilation produced no C code. Disassembly:\n" + res.get("disassembly", "")[:1000]
+                    tool_results.append({
+                        "tool": name,
+                        "address": res.get("address"),
+                        "name": res.get("name"),
+                        "decompiled_c": c_code[:1000],
+                        "output": tool_output_str[:500]
+                    })
+
+                    # Check for dynamic API loading pattern
+                    if "LoadLibraryA" in c_code and "GetProcAddress" in c_code:
+                        kn = KnowledgeNodeModel(
+                            analysis_id=analysis_id,
+                            node_type=KnowledgeNodeType.CAPABILITY.value,
+                            label="Dynamic API Resolution (LoadLibraryA / GetProcAddress)",
+                            properties={"address": res.get("address")},
+                            evidence={
+                                "artifact_id": str(artifact_id),
+                                "address_or_offset": res.get("address", addr),
+                                "snippet": c_code[:600],
+                                "description": "Resolves APIs dynamically to evade static import detection",
+                            },
+                        )
+                        db.add(kn)
+                        ann = GhidraAnnotationModel(
+                            analysis_id=analysis_id,
+                            artifact_id=artifact_id,
+                            annotation_type=GhidraAnnotationType.RENAME_FUNCTION.value,
+                            address=res.get("address", addr),
+                            target_name="main_loader",
+                            comment_text="Main execution routine with dynamic API resolution",
+                            status=AnnotationStatus.PROPOSED.value,
+                        )
+                        db.add(ann)
+                        await db.flush()
 
                 elif name == "get_xrefs":
                     addr = args.get("address", target)
                     res = await ghidra_bridge.xrefs(analysis_id, artifact_id, addr)
+                    tool_output_str = json.dumps(res)[:1000]
                     tool_results.append({"tool": name, "output": res})
 
                 elif name == "read_bytes":
                     addr = args.get("address_or_offset", target)
                     size = int(args.get("length", 64))
                     res = await ghidra_bridge.read_bytes(analysis_id, artifact_id, addr, size)
-                    tool_results.append({"tool": name, "output": res})
+                    tool_output_str = f"Hex: {res.get('hex', '')} | ASCII: {res.get('ascii', '')}"
+                    tool_results.append({
+                        "tool": name,
+                        "hex": res.get("hex"),
+                        "ascii": res.get("ascii"),
+                        "output": tool_output_str
+                    })
 
                 elif name == "list_functions":
                     res = await ghidra_bridge.list_functions(analysis_id, artifact_id)
-                    tool_results.append({"tool": name, "functions": res[:100]})
+                    tool_output_str = json.dumps(res[:50])
+                    tool_results.append({"tool": name, "functions": res[:50]})
 
                 elif name == "add_knowledge_node":
                     node_type = args.get("node_type", KnowledgeNodeType.CAPABILITY.value)
@@ -514,6 +697,7 @@ async def _execute_ghidra_worker(
                     )
                     db.add(kn)
                     await db.flush()
+                    tool_output_str = f"Successfully anchored KnowledgeNode '{label}' with ID {kn.id}"
                     tool_results.append({"tool": name, "node_id": str(kn.id), "label": label})
 
                 elif name == "add_annotation":
@@ -535,14 +719,26 @@ async def _execute_ghidra_worker(
                     )
                     db.add(ann)
                     await db.flush()
+                    tool_output_str = f"Successfully queued annotation {ann_type} at {addr}"
                     tool_results.append({"tool": name, "annotation_id": str(ann.id), "type": ann_type})
 
             except Exception as tool_err:
                 logger.warning(f"GhidraWorker tool {name} execution failed: {tool_err}")
+                tool_output_str = f"Error executing {name}: {tool_err}"
                 tool_results.append({"tool": name, "error": str(tool_err)})
 
-    content = response.content if isinstance(response, LLMMessage) else str(response)
-    return {"status": "ok", "summary": content, "tools_executed": tool_results}
+            # Provide tool output back to agent conversation for next step
+            worker_messages.append({
+                "role": "tool",
+                "tool_call_id": call_id,
+                "name": name,
+                "content": tool_output_str
+            })
+
+        if not step_had_tool:
+            break
+
+    return {"status": "ok", "summary": final_content, "tools_executed": tool_results}
 
 
 async def _execute_transform_worker(
@@ -553,11 +749,22 @@ async def _execute_transform_worker(
     profile: Union[LLMProfile, str],
     sandbox_worker: PythonSandboxWorker,
     db: AsyncSession,
+    triage_summary: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Handles script generation and sandbox execution for TransformWorker."""
     worker_messages = [
         {"role": "system", "content": TRANSFORM_WORKER_SYSTEM_PROMPT},
-        {"role": "user", "content": f"Task: {instruction}\nTarget: {target}"},
+        {
+            "role": "user",
+            "content": (
+                f"Task: {instruction}\nTarget: {target}\n"
+                f"Target Artifact ID: {artifact_id}\n"
+                f"Triage Context:\n{json.dumps(triage_summary or {}, indent=2)}\n\n"
+                f"Note: The system automatically extracts the target byte slice and mounts it at '/in/slice.bin'. "
+                f"Write your Python script to read from '/in/slice.bin', perform the decoding/decryption (e.g. XOR, RC4), "
+                f"and write any recovered payload to '/out/decoded.bin'. Print any decoded strings or keys to stdout."
+            ),
+        },
     ]
 
     try:
@@ -582,24 +789,66 @@ async def _execute_transform_worker(
 
             if name == "execute_python_script":
                 script_code = args.get("script_code", "")
-                offset = int(args.get("offset", 0))
+                raw_offset = args.get("offset")
+                file_offset = resolve_slice_offset(raw_offset, target, triage_summary or {})
+                if file_offset == 0 and triage_summary:
+                    for s in triage_summary.get("sections", []):
+                        if s.get("name") in (".data", ".rdata"):
+                            try:
+                                file_offset = int(str(s.get("raw_offset", 0)), 0)
+                                break
+                            except Exception:
+                                pass
+
                 length = args.get("length")
                 if length is not None:
-                    length = int(length)
+                    try:
+                        length = int(str(length), 0)
+                    except ValueError:
+                        length = 64
+                else:
+                    length = 64
+
+                if not script_code:
+                    tool_output_str = "Error: TransformWorker did not provide any script_code to execute."
+                    tool_results.append({"tool": name, "error": tool_output_str})
+                    continue
 
                 try:
                     res = await sandbox_worker.execute_script(
                         analysis_id=analysis_id,
                         artifact_id=artifact_id,
                         script_code=script_code,
-                        offset=offset,
+                        offset=file_offset,
                         length=length,
                     )
+
+                    stdout_str = res.get("stdout", "")
+                    spawned_id = res.get("spawned_artifact_id")
+
+                    # If successful and produced stdout or child artifact, anchor a KnowledgeNode
+                    if res.get("success") or stdout_str:
+                        kn = KnowledgeNodeModel(
+                            analysis_id=analysis_id,
+                            node_type=KnowledgeNodeType.CRYPTO_ROUTINE.value,
+                            label="Decoded Obfuscated Payload",
+                            properties={"offset": hex(file_offset), "script": script_code[:200]},
+                            evidence={
+                                "artifact_id": str(artifact_id),
+                                "address_or_offset": hex(file_offset),
+                                "snippet": stdout_str[:500] if stdout_str else f"Spawned child artifact {spawned_id}",
+                                "description": "Deobfuscated via Python sandbox execution",
+                            },
+                        )
+                        db.add(kn)
+                        await db.flush()
+
                     tool_results.append({
                         "tool": name,
                         "success": res.get("success", False),
-                        "stdout": res.get("stdout", "")[:300],
-                        "spawned_artifact_id": str(res["spawned_artifact_id"]) if res.get("spawned_artifact_id") else None,
+                        "offset": hex(file_offset),
+                        "stdout": stdout_str[:500],
+                        "spawned_artifact_id": str(spawned_id) if spawned_id else None,
                     })
                 except Exception as sb_err:
                     logger.warning(f"Sandbox execution failed: {sb_err}")

@@ -122,6 +122,19 @@ async def init_db() -> None:
                             ALTER TABLE analyses ADD CONSTRAINT chk_analysis_status CHECK (
                                 status IN ('PENDING_TRIAGE', 'TRIAGING', 'READY_FOR_AGENTS', 'ANALYZING', 'VERIFYING', 'REPORTING', 'COMPLETED', 'FAILED')
                             );
+                            ALTER TABLE artifacts DROP CONSTRAINT IF EXISTS chk_artifact_edge_type;
+                            ALTER TABLE artifacts ADD CONSTRAINT chk_artifact_edge_type CHECK (
+                                edge_type IN (
+                                    'ROOT',
+                                    'CONTAINS_MACRO',
+                                    'DECODED_BY_SCRIPT',
+                                    'EXTRACTED_PE',
+                                    'EXTRACTED_RESOURCE',
+                                    'SHELLCODE_CARVED',
+                                    'UNPACKED_PAYLOAD',
+                                    'EXTRACTED_FROM_ARCHIVE'
+                                )
+                            );
                         EXCEPTION
                             WHEN OTHERS THEN
                                 NULL;

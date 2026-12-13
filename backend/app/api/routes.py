@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import logging
 import asyncio
+from pathlib import Path
 from typing import Dict, List, Optional
 from uuid import UUID
 
@@ -22,10 +23,12 @@ from app.db.models import (
     AnalysisDetailResponse,
     AnalysisStatus,
     AnalysisTriageResponse,
+    AnnotationStatus,
     ArtifactTriageSummary,
     ArtifactTreeNode,
     DualGraphSummary,
     EvidenceAnchor,
+    GhidraAnnotationRead,
     HealthCheckResponse,
     KnowledgeEdgeRead,
     KnowledgeNodeRead,
@@ -94,6 +97,10 @@ async def health_check():
 async def create_analysis(
     background_tasks: BackgroundTasks,
     file: UploadFile = File(..., description="Malware sample or payload to be analyzed"),
+    archive_password: Optional[str] = Form(
+        default=None,
+        description="Password for password-protected ZIP archive",
+    ),
     llm_profile: LLMProfile = Form(
         default=LLMProfile.LOCAL,
         description="LLM routing profile (local, claude, gemini)",
@@ -134,6 +141,10 @@ async def create_analysis(
         db.add(analysis)
         await db.flush()  # Generates analysis.id
 
+        root_metadata = dict(quarantine_res.metadata)
+        if archive_password:
+            root_metadata["archive_password"] = archive_password
+
         # 3. Create Root Artifact #0 Node
         root_artifact = ArtifactModel(
             analysis_id=analysis.id,
@@ -146,7 +157,7 @@ async def create_analysis(
             mime_type=quarantine_res.mime_type,
             file_type=quarantine_res.file_type,
             storage_path=quarantine_res.storage_path,
-            metadata_json=quarantine_res.metadata,
+            metadata_json=root_metadata,
             triage_metadata={},
         )
         db.add(root_artifact)
@@ -294,6 +305,24 @@ async def get_analysis(
         for ke in analysis.knowledge_edges
     ]
 
+    # Format annotations
+    annotations_out = [
+        GhidraAnnotationRead(
+            id=ann.id,
+            analysis_id=ann.analysis_id,
+            artifact_id=ann.artifact_id,
+            annotation_type=ann.annotation_type,
+            address=ann.address,
+            target_name=ann.target_name,
+            target_type=ann.target_type,
+            comment_text=ann.comment_text,
+            status=AnnotationStatus(ann.status),
+            metadata=ann.metadata_json or {},
+            created_at=ann.created_at,
+        )
+        for ann in analysis.ghidra_annotations
+    ]
+
     # Summary metrics
     summary = DualGraphSummary(
         total_artifacts=len(analysis.artifacts),
@@ -321,8 +350,91 @@ async def get_analysis(
         artifact_tree=artifact_tree,
         knowledge_nodes=knowledge_nodes_out,
         knowledge_edges=knowledge_edges_out,
+        ghidra_annotations=annotations_out,
         report=report_out,
     )
+
+
+@router.delete(
+    "/api/v1/analyses/{analysis_id}",
+    tags=["Analyses"],
+    summary="Delete an analysis and clean up all associated records and storage files",
+    status_code=status.HTTP_200_OK,
+)
+async def delete_analysis(
+    analysis_id: UUID,
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Deletes the analysis tracking record, cascaded Dual-Graph entities
+    (artifacts, knowledge nodes, knowledge edges, annotations, reports),
+    and removes any orphaned quarantine .bin and exported .gzf files from disk.
+    """
+    stmt = (
+        select(AnalysisModel)
+        .where(AnalysisModel.id == analysis_id)
+        .options(
+            selectinload(AnalysisModel.artifacts),
+            selectinload(AnalysisModel.report),
+        )
+    )
+    res = await db.execute(stmt)
+    analysis = res.scalars().first()
+
+    if not analysis:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Analysis with ID '{analysis_id}' was not found.",
+        )
+
+    # Collect storage paths of quarantined .bin files and gzf files before deletion
+    artifact_storage_paths = [
+        art.storage_path for art in analysis.artifacts if art.storage_path
+    ]
+    report_gzf_path = analysis.report.gzf_export_path if analysis.report else None
+
+    # Delete the analysis from DB (cascades to artifacts, knowledge_nodes, knowledge_edges, ghidra_annotations, reports)
+    await db.delete(analysis)
+    await db.commit()
+
+    # Clean up exported .gzf files on disk
+    exports_dir = quarantine_service.storage_dir / "exports"
+    if exports_dir.exists():
+        for f in exports_dir.glob(f"{analysis_id}_*.gzf"):
+            try:
+                f.unlink(missing_ok=True)
+                logger.info(f"Removed .gzf export file: {f}")
+            except Exception as e:
+                logger.warning(f"Failed to remove .gzf file {f}: {e}")
+
+    if report_gzf_path:
+        stmt_gzf = select(ReportModel).where(ReportModel.gzf_export_path == report_gzf_path)
+        res_gzf = await db.execute(stmt_gzf)
+        if not res_gzf.scalars().first():
+            try:
+                Path(report_gzf_path).unlink(missing_ok=True)
+            except Exception as e:
+                logger.warning(f"Failed to remove report gzf file {report_gzf_path}: {e}")
+
+    # Clean up quarantined .bin files if not referenced by any other analysis
+    for path_str in set(artifact_storage_paths):
+        stmt_ref = select(ArtifactModel).where(ArtifactModel.storage_path == path_str)
+        res_ref = await db.execute(stmt_ref)
+        still_referenced = res_ref.scalars().first()
+        if not still_referenced:
+            try:
+                p = Path(path_str)
+                if p.exists():
+                    p.unlink(missing_ok=True)
+                    logger.info(f"Removed unreferenced quarantine file: {path_str}")
+            except Exception as e:
+                logger.warning(f"Failed to remove quarantine file {path_str}: {e}")
+
+    return {
+        "status": "deleted",
+        "analysis_id": str(analysis_id),
+        "message": f"Analysis '{analysis_id}' and all associated records deleted successfully.",
+    }
 
 
 @router.get(

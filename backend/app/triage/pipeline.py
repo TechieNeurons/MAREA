@@ -24,6 +24,11 @@ from app.db.models import (
 )
 from app.db.orm import AnalysisModel, ArtifactModel, KnowledgeNodeModel
 from app.services.quarantine import quarantine_service
+from app.triage.archive_extractor import (
+    ArchiveExtractionError,
+    InvalidPasswordError,
+    extract_archive,
+)
 from app.triage.doc_analyzer import DocumentAnalyzer
 from app.triage.elf_analyzer import ELFAnalyzer
 from app.triage.entropy import calculate_entropy, sliding_window_entropy
@@ -47,12 +52,13 @@ def route_file_format(data: bytes, filename: str) -> str:
         return "PDF"
     if len(data) >= 8 and data.startswith(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"):
         return "OFFICE_DOC"
-    if len(data) >= 4 and data.startswith(b"PK\x03\x04"):
+    if len(data) >= 4 and (data.startswith(b"PK\x03\x04") or data.startswith(b"PK\x05\x06") or data.startswith(b"PK\x07\x08")):
         fn_lower = filename.lower()
         if any(fn_lower.endswith(ext) for ext in (".docx", ".xlsx", ".pptx", ".docm", ".xlsm", ".pptm", ".dotm")):
             return "OFFICE_DOC"
         if b"[Content_Types].xml" in data[:2048] or b"word/" in data[:2048] or b"xl/" in data[:2048]:
             return "OFFICE_DOC"
+        return "ZIP"
 
     # Fallback to python-magic
     try:
@@ -66,10 +72,15 @@ def route_file_format(data: bytes, filename: str) -> str:
             return "PDF"
         if any(t in mime for t in ("msword", "officedocument", "ms-excel", "ms-powerpoint", "x-ole-storage")):
             return "OFFICE_DOC"
+        if "zip" in mime:
+            return "ZIP"
         if "text/" in mime:
             return "SCRIPT_OR_TEXT"
     except Exception:
         pass
+
+    if filename.lower().endswith(".zip"):
+        return "ZIP"
 
     # Fallback to text check
     try:
@@ -111,6 +122,7 @@ class TriagePipeline:
         analysis.status = AnalysisStatus.TRIAGING.value
         await self.db.commit()
 
+        root_art_id: Optional[UUID] = None
         try:
             # Load existing artifacts
             art_stmt = (
@@ -128,6 +140,7 @@ class TriagePipeline:
             root_art = existing_artifacts[0] if existing_artifacts else None
             if not root_art:
                 raise ValueError(f"Analysis '{analysis_id}' has no root artifact.")
+            root_art_id = root_art.id
 
             # 2. Run recursive triage starting from root artifact
             has_malicious_indicators = False
@@ -176,9 +189,16 @@ class TriagePipeline:
                     .values(status=AnalysisStatus.FAILED.value)
                 )
                 await self.db.execute(stmt_fail)
+                if root_art_id:
+                    stmt_art = (
+                        update(ArtifactModel)
+                        .where(ArtifactModel.id == root_art_id)
+                        .values(triage_metadata={"error": str(exc), "status": "FAILED"})
+                    )
+                    await self.db.execute(stmt_art)
                 await self.db.commit()
             except Exception as ex_fail:
-                logger.error(f"Failed to record FAILED status for analysis '{analysis_id}': {ex_fail}")
+                logger.error(f"Failed to record FAILED status for analysis '{analysis_id}': {ex_fail}", exc_info=True)
 
     async def _triage_artifact_recursive(
         self,
@@ -224,6 +244,24 @@ class TriagePipeline:
             doc_analyzer = DocumentAnalyzer(data, filename=filename)
             format_findings = doc_analyzer.analyze()
             extractable_children.extend(doc_analyzer.extractable_children)
+        elif fmt == "ZIP":
+            archive_pwd = (artifact.metadata_json or {}).get("archive_password")
+            if not archive_pwd and analysis.artifacts:
+                archive_pwd = (analysis.artifacts[0].metadata_json or {}).get("archive_password")
+
+            extracted_files = extract_archive(data, password=archive_pwd)
+            format_findings = {
+                "format": "ZIP",
+                "extracted_files_count": len(extracted_files),
+                "file_names": [f["name"] for f in extracted_files],
+            }
+            for ef in extracted_files:
+                extractable_children.append({
+                    "data": ef["data"],
+                    "name": ef["name"],
+                    "edge_type": ArtifactEdgeType.EXTRACTED_FROM_ARCHIVE.value,
+                    "source": f"ZIP Archive Extraction ({ef['name']})",
+                })
         else:
             format_findings = {
                 "format": fmt,

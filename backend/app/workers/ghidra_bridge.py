@@ -60,7 +60,11 @@ class GhidraBridge:
             "artifact_index": artifact.artifact_index,
             "address": address
         }
-        return await self._post("/tools/decompile", req)
+        res = await self._post("/tools/decompile", req)
+        c_code = res.get("decompiled_c") or res.get("c_code") or res.get("pseudocode", "")
+        res["decompiled_c"] = c_code
+        res["c_code"] = c_code
+        return res
 
     async def xrefs(self, analysis_id: UUID, artifact_id: UUID, address: str) -> dict:
         artifact = await self._get_artifact(artifact_id)

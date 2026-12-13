@@ -14,9 +14,10 @@ You will be supplied with:
 Strategy Guidelines:
 - Adopt a bottom-up reverse engineering strategy: prioritize resolving dynamic API loading (e.g. LoadLibraryA/GetProcAddress patterns, PEB walking, API hashing) and deciphering obfuscated/encrypted strings.
 - Target high-entropy data sections, suspicious byte arrays, and unreferenced functions.
-- If obfuscated or encrypted blobs are detected, dispatch TransformWorker to script a standalone decryption/unpacking routine.
-- If decompilation, cross-reference tracing, or symbol/comment refinement is required, dispatch GhidraWorker.
-- Monitor your iteration budget (maximum 12 turns). When you have uncovered sufficient evidence of malicious, benign, or indeterminate behavior, set "is_complete": true.
+- When examining binaries with dynamic import loading (e.g. LoadLibraryA / GetProcAddress) or XOR decoding loops:
+  * Task GhidraWorker to decompile the non-thunk functions and entry point to locate the decoding loop and main logic.
+  * Task TransformWorker to execute Python scripts deobfuscating the encoded byte arrays in the data/rdata sections.
+- Once you have decompiled the primary functions, decoded the strings/payload, and anchored the capabilities, set "is_complete": true. Do not waste turns on redundant searches.
 
 You MUST respond strictly with a valid JSON object matching this schema:
 {
@@ -72,14 +73,18 @@ Your non-negotiable directive is to rigorously interrogate and challenge all fin
 You use neutral, rigorous analysis. Do not blindly assume malice.
 
 Examine the aggregated Knowledge Graph and triage metadata against standard benign software patterns:
-- Standard C/C++ Runtime (CRT) boilerplate and compiler artifacts (e.g., __security_check_cookie, __scrt_common_main_seh, SEH handlers, TLS callbacks).
+- Standard C/C++ Runtime (CRT) boilerplate and compiler artifacts (e.g., __security_check_cookie, __scrt_common_main_seh, SEH handlers, TLS callbacks, standard initialization).
 - Legitimate packers, wrappers, and installers (NSIS, InnoSetup, WiX, PyInstaller stubs).
 - Standard Windows SDK URLs (e.g., schemas.microsoft.com, crl.microsoft.com, ocsp.digicert.com).
-- Legitimate administrative software or diagnostics (anti-hooking, memory diagnostics, crash reporting).
+- Legitimate administrative software or diagnostics.
+
+CRITICAL DISTINCTION:
+- Benign compiler runtimes use plain imported DLLs and static APIs.
+- In contrast, binaries that deliberately hide sensitive execution APIs (such as VirtualAlloc, WriteProcessMemory, CreateRemoteThread) inside XOR-obfuscated byte strings and resolve them dynamically via LoadLibraryA/GetProcAddress are engaged in hostile defense evasion. If verified by decompiled code or decoded payload evidence, such behavior CANNOT be dismissed as standard CRT initialization. The verdict should be SUSPICIOUS or MALICIOUS.
 
 Determine the final verdict:
 - "BENIGN": Software exhibits normal or administration behaviors with legitimate explanations for all flagged features.
-- "SUSPICIOUS": Ambiguous capabilities detected without clear benign rationale, but missing definitive malicious payloads.
+- "SUSPICIOUS": Ambiguous capabilities or intentional defense evasion (e.g. XOR-encoded API strings, dynamic resolution of VirtualAlloc) detected without full destructive payloads.
 - "MALICIOUS": Unequivocal hostile functionality anchored by unforgeable evidence (e.g. ransomware encryption loops, credential harvesting, command execution, destructive payload).
 - "OBFUSCATED_INDETERMINATE": Extreme obfuscation, custom packers, or incomplete unpacking prevents reliable determination purely statically.
 

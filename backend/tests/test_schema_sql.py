@@ -29,6 +29,7 @@ def test_schema_sql_exists_and_contains_required_tables():
     assert "chk_analysis_llm_profile" in content
     assert "chk_analysis_verdict" in content
     assert "chk_artifact_edge_type" in content
+    assert "'EXTRACTED_FROM_ARCHIVE'" in content
     assert "chk_knowledge_node_type" in content
     assert "chk_knowledge_edge_type" in content
     assert "chk_ghidra_annotation_type" in content

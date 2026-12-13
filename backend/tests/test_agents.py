@@ -240,7 +240,12 @@ async def test_full_multi_agent_orchestration_loop(test_session: AsyncSession):
                     ],
                 )
             else:
-                # GhidraWorker
+                # GhidraWorker: if tool results are already fed back, finish task
+                if any(m.get("role") == "tool" for m in messages):
+                    return LLMMessage(
+                        role="assistant",
+                        content="Finished decompilation and anchored findings in Knowledge Graph.",
+                    )
                 return LLMMessage(
                     role="assistant",
                     content="Decompiling 0x00401200 and anchoring dynamic API resolution.",
@@ -347,14 +352,17 @@ async def test_full_multi_agent_orchestration_loop(test_session: AsyncSession):
     assert analysis.verdict == VerdictEnum.MALICIOUS.value
     assert float(analysis.confidence_score) == 0.96
 
-    # Verify KnowledgeNode was anchored with EvidenceAnchor
-    assert len(analysis.knowledge_nodes) >= 1
-    kn = analysis.knowledge_nodes[0]
-    assert kn.node_type == KnowledgeNodeType.CAPABILITY.value
-    assert kn.label == "Dynamic API Resolution (VirtualAlloc)"
-    assert kn.evidence["artifact_id"] == str(artifact_id)
-    assert kn.evidence["address_or_offset"] == "0x00401200"
-    assert "VirtualAlloc" in kn.evidence["snippet"]
+    # Verify KnowledgeNodes were anchored with EvidenceAnchor
+    assert len(analysis.knowledge_nodes) >= 2
+    cap_node = next((n for n in analysis.knowledge_nodes if n.node_type == KnowledgeNodeType.CAPABILITY.value), None)
+    assert cap_node is not None
+    assert cap_node.label == "Dynamic API Resolution (VirtualAlloc)"
+    assert cap_node.evidence["artifact_id"] == str(artifact_id)
+    assert cap_node.evidence["address_or_offset"] == "0x00401200"
+    assert "VirtualAlloc" in cap_node.evidence["snippet"]
+
+    crypto_node = next((n for n in analysis.knowledge_nodes if n.node_type == KnowledgeNodeType.CRYPTO_ROUTINE.value), None)
+    assert crypto_node is not None
 
     # Verify GhidraAnnotation status
     assert len(analysis.ghidra_annotations) >= 1

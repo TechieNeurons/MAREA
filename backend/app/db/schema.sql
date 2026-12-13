@@ -68,7 +68,8 @@ CREATE TABLE IF NOT EXISTS artifacts (
             'EXTRACTED_PE',
             'EXTRACTED_RESOURCE',
             'SHELLCODE_CARVED',
-            'UNPACKED_PAYLOAD'
+            'UNPACKED_PAYLOAD',
+            'EXTRACTED_FROM_ARCHIVE'
         )
     ),
     CONSTRAINT uq_analysis_artifact_sha UNIQUE (analysis_id, sha256)

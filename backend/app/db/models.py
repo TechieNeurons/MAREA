@@ -49,6 +49,8 @@ class ArtifactEdgeType(str, Enum):
     EXTRACTED_RESOURCE = "EXTRACTED_RESOURCE"
     SHELLCODE_CARVED = "SHELLCODE_CARVED"
     UNPACKED_PAYLOAD = "UNPACKED_PAYLOAD"
+    EXTRACTED_FROM_ARCHIVE = "EXTRACTED_FROM_ARCHIVE"
+
 
 
 class KnowledgeNodeType(str, Enum):
@@ -262,6 +264,12 @@ class ReportRead(BaseModel):
     gzf_export_path: Optional[str] = None
     created_at: datetime
 
+    @property
+    def mermaid_diagram(self) -> Optional[str]:
+        if self.knowledge_graph_snapshot and isinstance(self.knowledge_graph_snapshot, dict):
+            return self.knowledge_graph_snapshot.get("mermaid_diagram")
+        return None
+
 
 # ==============================================================================
 # Analysis API Contracts
@@ -302,6 +310,7 @@ class AnalysisDetailResponse(BaseModel):
     artifact_tree: List[ArtifactTreeNode] = Field(default_factory=list)
     knowledge_nodes: List[KnowledgeNodeRead] = Field(default_factory=list)
     knowledge_edges: List[KnowledgeEdgeRead] = Field(default_factory=list)
+    ghidra_annotations: List[GhidraAnnotationRead] = Field(default_factory=list)
     report: Optional[ReportRead] = None
 
 

@@ -103,28 +103,28 @@ def repair_and_parse_json(raw_text: str) -> Any:
         if last_bracket != -1 and last_bracket > first_bracket:
             cleaned = cleaned[first_bracket : last_bracket + 1]
 
-    # 3. Direct attempt
+    # 3. Direct attempt with strict=False to handle literal newlines/control characters
     try:
-        return json.loads(cleaned)
+        return json.loads(cleaned, strict=False)
     except json.JSONDecodeError:
         pass
 
     # 4. Remove trailing commas before closing braces/brackets
     repaired = re.sub(r",\s*([}\]])", r"\1", cleaned)
     try:
-        return json.loads(repaired)
+        return json.loads(repaired, strict=False)
     except json.JSONDecodeError:
         pass
 
     # 5. Fix common single-quote JSON (if double quotes not present inside strings)
     try:
         single_quote_repaired = repaired.replace("'", '"')
-        return json.loads(single_quote_repaired)
+        return json.loads(single_quote_repaired, strict=False)
     except Exception:
         pass
 
     # Re-raise with original cleaned string for context
-    return json.loads(cleaned)
+    return json.loads(cleaned, strict=False)
 
 
 async def call_llm(

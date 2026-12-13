@@ -100,16 +100,47 @@ def list_functions(req: FunctionListRequest):
     return {"functions": funcs[:100]} # Limit to 100 for brevity
 
 def get_address_from_string(program, addr_str: str):
+    addr_str = str(addr_str).strip()
+    addr_factory = program.getAddressFactory()
+
+    # 1. Try stripping 0x/0X prefix
+    clean_hex = addr_str[2:] if addr_str.lower().startswith("0x") else addr_str
     try:
-        if addr_str.startswith("0x") or all(c in "0123456789abcdefABCDEF" for c in addr_str):
-            return program.getAddressFactory().getAddress(addr_str)
+        addr = addr_factory.getAddress(clean_hex)
+        if addr:
+            return addr
     except Exception:
         pass
-    
-    # Try symbol table
+
+    # 2. Try raw address string
+    try:
+        addr = addr_factory.getAddress(addr_str)
+        if addr:
+            return addr
+    except Exception:
+        pass
+
+    # 3. Try symbol table
     symbols = program.getSymbolTable().getSymbols(addr_str)
     for s in symbols:
         return s.getAddress()
+
+    # 4. If name starts with FUN_XXXXX, try resolving the hex address part
+    if addr_str.upper().startswith("FUN_"):
+        try:
+            hex_part = addr_str[4:]
+            addr = addr_factory.getAddress(hex_part)
+            if addr:
+                return addr
+        except Exception:
+            pass
+
+    # 5. Search function manager by name
+    fm = program.getFunctionManager()
+    for f in fm.getFunctions(True):
+        if f.getName() == addr_str:
+            return f.getEntryPoint()
+
     return None
 
 @router.post("/decompile")
@@ -124,28 +155,45 @@ def decompile_function(req: DecompileRequest):
             addr = get_address_from_string(program, req.address)
             if not addr:
                 raise HTTPException(status.HTTP_404_NOT_FOUND, f"Could not resolve address or symbol {req.address}")
-            
+
             fm = program.getFunctionManager()
             func = fm.getFunctionAt(addr)
             if not func:
                 func = fm.getFunctionContaining(addr)
-                
+
             if not func:
                 raise HTTPException(status.HTTP_404_NOT_FOUND, f"No function at {req.address}")
-            
+
             from ghidra.app.decompiler import DecompInterface
             ifc = DecompInterface()
             ifc.openProgram(program)
             res = ifc.decompileFunction(func, 30, flat_api.getMonitor())
-            
+
             c_code = ""
             if res.decompileCompleted():
-                c_code = res.getDecompiledFunction().getC()
-                
+                decomp_fn = res.getDecompiledFunction()
+                if decomp_fn:
+                    c_code = decomp_fn.getC()
+
+            # Disassemble instructions
+            instructions = []
+            try:
+                listing = program.getListing()
+                for inst in listing.getInstructions(func.getBody(), True):
+                    instructions.append(f"{inst.getAddress().toString()}: {inst.toString()}")
+                    if len(instructions) >= 100:
+                        break
+            except Exception:
+                pass
+            disasm_text = "\n".join(instructions)
+
             return {
                 "address": func.getEntryPoint().toString(),
                 "name": func.getName(),
-                "c_code": c_code
+                "c_code": c_code,
+                "decompiled_c": c_code,
+                "pseudocode": c_code,
+                "disassembly": disasm_text
             }
     except HTTPException:
         raise
@@ -212,25 +260,30 @@ def read_bytes(req: ReadBytesRequest):
     try:
         with pyghidra.open_program(str(file_path)) as flat_api:
             program = flat_api.getCurrentProgram()
-            addr = program.getAddressFactory().getAddress(target)
+            addr = get_address_from_string(program, target)
             
             if addr:
                 try:
                     mem = program.getMemory()
                     data = bytearray(req.size)
                     bytes_read = mem.getBytes(addr, data)
+                    raw_bytes = bytes(data[:bytes_read])
+                    ascii_repr = "".join(chr(b) if 32 <= b < 127 else "." for b in raw_bytes)
                     return {
-                        "hex": bytes(data[:bytes_read]).hex(),
-                        "address": addr.toString()
+                        "hex": raw_bytes.hex(),
+                        "ascii": ascii_repr,
+                        "address": addr.toString(),
+                        "size": bytes_read
                     }
-                except Exception:
-                    pass
+                except Exception as mem_err:
+                    logger.warning(f"Memory read error at {addr}: {mem_err}")
 
             offset = int(target, 16) if target.startswith("0x") else int(target)
             with open(file_path, "rb") as f:
                 f.seek(offset)
                 data = f.read(req.size)
-            return {"hex": data.hex(), "offset": hex(offset)}
+            ascii_repr = "".join(chr(b) if 32 <= b < 127 else "." for b in data)
+            return {"hex": data.hex(), "ascii": ascii_repr, "offset": hex(offset)}
     except Exception as e:
         logger.error(f"Error reading bytes: {e}")
         raise HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, str(e))

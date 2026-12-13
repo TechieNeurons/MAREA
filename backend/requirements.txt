@@ -22,3 +22,5 @@ pytest-mock>=3.12.0
 aiosqlite>=0.20.0
 weasyprint>=62.0
 jinja2>=3.1.4
+pyzipper>=0.3.6
+

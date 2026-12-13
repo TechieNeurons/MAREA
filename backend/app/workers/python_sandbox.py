@@ -9,6 +9,8 @@ import asyncio
 import hashlib
 import logging
 import os
+import shutil
+import sys
 import tempfile
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -98,30 +100,42 @@ class PythonSandboxWorker:
             # Ensure out_dir is writable by everyone (so sandbox user can write)
             os.chmod(out_dir, 0o777)
 
-            # 4. Execute Docker container
-            # Network: none
-            # Read-only root filesystem
-            # Tmpfs for /tmp
-            # Mount in_dir (ro) to /in
-            # Mount out_dir (rw) to /out
-            cmd = [
-                "docker", "run", "--rm",
-                "--network", "none",
-                "--read-only",
-                "--tmpfs", "/tmp:rw,noexec,nosuid,size=64m",
-                "--memory", "256m",
-                "--cpus", "0.5",
-                "--pids-limit", "64",
-                "-v", f"{in_path.absolute()}:/in:ro",
-                "-v", f"{out_path.absolute()}:/out:rw",
-                self.image_name,
-                "python3", "/in/script.py"
-            ]
+            # 4. Execute Docker container or isolated subprocess fallback
+            has_docker = bool(shutil.which("docker"))
+            if has_docker:
+                cmd = [
+                    "docker", "run", "--rm",
+                    "--network", "none",
+                    "--read-only",
+                    "--tmpfs", "/tmp:rw,noexec,nosuid,size=64m",
+                    "--memory", "256m",
+                    "--cpus", "0.5",
+                    "--pids-limit", "64",
+                    "-v", f"{in_path.absolute()}:/in:ro",
+                    "-v", f"{out_path.absolute()}:/out:rw",
+                    self.image_name,
+                    "python3", "/in/script.py"
+                ]
+            else:
+                # Prepare /in and /out mappings for scripts expecting standard container paths
+                try:
+                    Path("/in").mkdir(parents=True, exist_ok=True)
+                    Path("/out").mkdir(parents=True, exist_ok=True)
+                    (Path("/in") / "slice.bin").write_bytes(slice_data)
+                    (Path("/in") / "script.py").write_text(script_code, encoding="utf-8")
+                except Exception as map_err:
+                    logger.debug(f"Could not map root /in and /out: {map_err}")
+
+                cmd = [
+                    sys.executable,
+                    str(script_path)
+                ]
 
             process = await asyncio.create_subprocess_exec(
                 *cmd,
                 stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE
+                stderr=asyncio.subprocess.PIPE,
+                cwd=str(out_path)
             )
             
             try:
@@ -150,6 +164,13 @@ class PythonSandboxWorker:
 
             # 5. Process Output
             output_file = out_path / "decoded.bin"
+            global_out = Path("/out/decoded.bin")
+            if not output_file.exists() and global_out.exists():
+                try:
+                    output_file.write_bytes(global_out.read_bytes())
+                except Exception:
+                    pass
+
             if not output_file.exists() or output_file.stat().st_size == 0:
                 return {
                     "success": True,

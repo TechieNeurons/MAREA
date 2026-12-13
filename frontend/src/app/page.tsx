@@ -2,7 +2,7 @@
 
 import { useState, useEffect, DragEvent } from "react";
 import { useRouter } from "next/navigation";
-import { UploadCloud, File, PlayCircle, Loader2 } from "lucide-react";
+import { UploadCloud, File, PlayCircle, Loader2, Trash2 } from "lucide-react";
 
 type AnalysisHistory = {
   analysis_id: string;
@@ -16,6 +16,7 @@ type AnalysisHistory = {
 export default function Dashboard() {
   const router = useRouter();
   const [file, setFile] = useState<File | null>(null);
+  const [archivePassword, setArchivePassword] = useState("");
   const [llmProfile, setLlmProfile] = useState("gemini");
   const [isDragging, setIsDragging] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -33,6 +34,27 @@ export default function Dashboard() {
       }
     } catch (e) {
       console.error("Failed to fetch history", e);
+    }
+  };
+
+  const handleDelete = async (analysisId: string, sampleName: string, e: React.MouseEvent) => {
+    e.stopPropagation();
+    if (!confirm(`Are you sure you want to delete analysis for "${sampleName}"? All related artifacts and files will be permanently removed.`)) {
+      return;
+    }
+    try {
+      const apiUrl = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
+      const res = await fetch(`${apiUrl}/api/v1/analyses/${analysisId}`, {
+        method: "DELETE",
+      });
+      if (res.ok) {
+        setHistory((prev) => prev.filter((item) => item.analysis_id !== analysisId));
+      } else {
+        alert("Failed to delete analysis.");
+      }
+    } catch (err) {
+      console.error("Failed to delete analysis", err);
+      alert("Error deleting analysis.");
     }
   };
 
@@ -59,6 +81,9 @@ export default function Dashboard() {
     const formData = new FormData();
     formData.append("file", file);
     formData.append("llm_profile", llmProfile);
+    if (archivePassword.trim()) {
+      formData.append("archive_password", archivePassword.trim());
+    }
 
     try {
       const apiUrl = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
@@ -172,6 +197,22 @@ export default function Dashboard() {
                 </p>
               </div>
 
+              <div>
+                <label className="block text-sm font-medium text-gray-700 mb-2">
+                  Archive Password (for .zip samples)
+                </label>
+                <input
+                  type="text"
+                  value={archivePassword}
+                  onChange={(e) => setArchivePassword(e.target.value)}
+                  placeholder="e.g. infected"
+                  className="block w-full rounded-md border-gray-300 shadow-sm focus:border-blue-500 focus:ring-blue-500 sm:text-sm p-2 border font-mono"
+                />
+                <p className="text-xs text-gray-500 mt-1">
+                  Optional password for password-protected ZIP archives.
+                </p>
+              </div>
+
               <button
                 disabled={!file || isSubmitting}
                 onClick={handleUpload}
@@ -222,12 +263,19 @@ export default function Dashboard() {
                     <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-500">
                       {new Date(item.created_at).toLocaleString()}
                     </td>
-                    <td className="px-6 py-4 whitespace-nowrap text-right text-sm font-medium">
+                    <td className="px-6 py-4 whitespace-nowrap text-right text-sm font-medium space-x-3">
                       <button 
                         onClick={() => router.push(`/analyses/${item.analysis_id}`)}
-                        className="text-blue-600 hover:text-blue-900"
+                        className="text-blue-600 hover:text-blue-900 inline-flex items-center"
                       >
                         View &rarr;
+                      </button>
+                      <button
+                        onClick={(e) => handleDelete(item.analysis_id, item.sample_name, e)}
+                        className="text-red-500 hover:text-red-700 inline-flex items-center p-1 rounded hover:bg-red-50 transition-colors"
+                        title="Delete analysis"
+                      >
+                        <Trash2 className="w-4 h-4" />
                       </button>
                     </td>
                   </tr>

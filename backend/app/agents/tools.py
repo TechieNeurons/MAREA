@@ -158,22 +158,22 @@ TRANSFORM_TOOLS: List[Dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "execute_python_script",
-            "description": "Executes a Python deobfuscation or decryption script in an isolated Docker sandbox with --network none. Input slice is at /in/slice.bin, write decoded payload to /out/decoded.bin.",
+            "description": "Executes a Python deobfuscation or decryption script in an isolated Docker sandbox with --network none. The system automatically extracts the target byte slice from the binary and mounts it at /in/slice.bin. Write decoded/unpacked output to /out/decoded.bin, and print decoded strings/keys to stdout.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "script_code": {
                         "type": "string",
-                        "description": "Self-contained Python script to decrypt/decode target bytes."
+                        "description": "Self-contained Python script to decrypt/decode target bytes from /in/slice.bin and write payload to /out/decoded.bin."
                     },
                     "offset": {
-                        "type": "integer",
-                        "description": "File offset in the artifact to extract as /in/slice.bin (default: 0).",
-                        "default": 0
+                        "type": "string",
+                        "description": "File offset or virtual address (hex string e.g. '0x1e00' or '0x140003000', or integer) where the target byte slice starts (default: '0').",
+                        "default": "0"
                     },
                     "length": {
                         "type": "integer",
-                        "description": "Number of bytes to extract (or omit to extract from offset to EOF)."
+                        "description": "Number of bytes to extract into /in/slice.bin (or omit to extract from offset to EOF)."
                     }
                 },
                 "required": ["script_code"]
