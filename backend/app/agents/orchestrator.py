@@ -382,8 +382,7 @@ async def run_orchestrator(analysis_id: UUID, db: AsyncSession) -> None:
         )
         tactics = reporter_output.get("tactics_techniques", [])
         iocs = reporter_output.get("indicators_of_compromise", [])
-        mermaid_code = reporter_output.get(
-            "mermaid_diagram",
+        mermaid_code = reporter_output.get("mermaid_diagram") or (
             "flowchart TD\n    A[Ingest Sample] --> B[Static Triage]\n    B --> C[Agent Analysis]\n    C --> D[Final Verdict]"
         )
 

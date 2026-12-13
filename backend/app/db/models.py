@@ -257,6 +257,8 @@ class ReportRead(BaseModel):
     tactics_techniques: List[Dict[str, Any]] = Field(default_factory=list)
     indicators_of_compromise: List[Dict[str, Any]] = Field(default_factory=list)
     skeptic_critique: Dict[str, Any] = Field(default_factory=dict)
+    artifact_graph_snapshot: Dict[str, Any] = Field(default_factory=dict)
+    knowledge_graph_snapshot: Dict[str, Any] = Field(default_factory=dict)
     gzf_export_path: Optional[str] = None
     created_at: datetime
 
