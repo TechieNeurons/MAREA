@@ -5,11 +5,12 @@ FastAPI Routes for MAREA Ingestion, Dual-Graph Exploration, and Health.
 from __future__ import annotations
 
 import logging
+import asyncio
 from typing import Dict, List, Optional
 from uuid import UUID
 
 from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, Query, UploadFile, status
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from sqlalchemy import desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -42,6 +43,7 @@ from app.db.orm import (
 )
 from app.services.quarantine import quarantine_service
 from app.services.task_runner import task_runner
+from app.agents.sse import sse_manager
 
 logger = logging.getLogger("marea.api")
 
@@ -514,3 +516,81 @@ async def download_ghidra_gzf(
         media_type="application/octet-stream",
         filename=f"{artifact.sha256[:8]}_{artifact.artifact_index}.gzf"
     )
+
+# ==============================================================================
+# 6. Multi-Agent Orchestration & SSE Streaming
+# ==============================================================================
+
+@router.post(
+    "/api/v1/analyses/{analysis_id}/run-agents",
+    tags=["Agents"],
+    summary="Start the multi-agent analysis loop",
+)
+async def start_agents(
+    analysis_id: UUID,
+    background_tasks: BackgroundTasks,
+    db: AsyncSession = Depends(get_db),
+):
+    stmt = select(AnalysisModel).where(AnalysisModel.id == analysis_id)
+    result = await db.execute(stmt)
+    analysis = result.scalars().first()
+    
+    if not analysis:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Analysis not found"
+        )
+        
+    if analysis.status != AnalysisStatus.READY_FOR_AGENTS.value:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Analysis is not READY_FOR_AGENTS (current: {analysis.status})"
+        )
+        
+    # Start orchestrator in background task via task_runner
+    background_tasks.add_task(task_runner.run_agents_task, analysis.id)
+    
+    return {"message": "Agent orchestration started", "analysis_id": str(analysis_id)}
+
+
+@router.get(
+    "/api/v1/analyses/{analysis_id}/stream",
+    tags=["Agents"],
+    summary="Stream agent execution logs via Server-Sent Events (SSE)",
+)
+async def stream_agent_logs(analysis_id: UUID):
+    analysis_id_str = str(analysis_id)
+    
+    async def event_generator():
+        queue = sse_manager.add_listener(analysis_id_str)
+        try:
+            while True:
+                message = await queue.get()
+                yield message
+        except asyncio.CancelledError:
+            sse_manager.remove_listener(analysis_id_str, queue)
+            
+    return StreamingResponse(event_generator(), media_type="text/event-stream")
+
+@router.get(
+    "/api/v1/analyses/{analysis_id}/report",
+    response_model=ReportRead,
+    tags=["Analyses"],
+    summary="Get the final synthesized report for an analysis",
+)
+async def get_analysis_report(
+    analysis_id: UUID,
+    db: AsyncSession = Depends(get_db),
+):
+    stmt = select(ReportModel).where(ReportModel.analysis_id == analysis_id)
+    result = await db.execute(stmt)
+    report = result.scalars().first()
+    
+    if not report:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Report not generated yet."
+        )
+        
+    return report
+

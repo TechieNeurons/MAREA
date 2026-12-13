@@ -43,5 +43,23 @@ class TaskRunner:
                     exc_info=True
                 )
 
+    async def run_agents_task(self, analysis_id: UUID) -> None:
+        """
+        Background worker entrypoint to execute the multi-agent orchestration loop.
+        Allocates a dedicated DB session to avoid lifecycle collision with request scope.
+        """
+        from app.agents.orchestrator import run_orchestrator
+
+        logger.info(f"TaskRunner starting agent orchestration for analysis '{analysis_id}'")
+        async with self.session_maker() as session:
+            try:
+                await run_orchestrator(analysis_id, session)
+            except Exception as exc:
+                logger.error(
+                    f"Unhandled exception in background agent worker for '{analysis_id}': {exc}",
+                    exc_info=True
+                )
+
+
 
 task_runner = TaskRunner()

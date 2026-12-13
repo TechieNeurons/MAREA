@@ -18,4 +18,5 @@ flare-capa>=7.0.0
 flare-floss>=3.0.0
 pytest>=8.0.0
 pytest-asyncio>=0.23.0
+pytest-mock>=3.12.0
 aiosqlite>=0.20.0

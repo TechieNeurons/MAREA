@@ -449,3 +449,13 @@ class ReportModel(Base):
         "AnalysisModel",
         back_populates="report"
     )
+
+
+# Convenient domain aliases for backwards compatibility and clean imports
+Analysis = AnalysisModel
+Artifact = ArtifactModel
+KnowledgeNode = KnowledgeNodeModel
+KnowledgeEdge = KnowledgeEdgeModel
+GhidraAnnotation = GhidraAnnotationModel
+Report = ReportModel
+
