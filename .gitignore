@@ -54,3 +54,14 @@ htmlcov/
 .pytest_cache/
 
 GEMINI.md
+*.env.local
+quarantine/
+*.gzf
+*.exe
+*.dll
+*.zip
+marea_sim_sample.*
+__pycache__/
+.pytest_cache/
+node_modules/
+.next/
