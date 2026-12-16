@@ -23,7 +23,7 @@ CREATE TABLE IF NOT EXISTS analyses (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
 
     CONSTRAINT chk_analysis_status CHECK (
-        status IN ('PENDING_TRIAGE', 'TRIAGING', 'READY_FOR_AGENTS', 'ANALYZING', 'VERIFYING', 'REPORTING', 'COMPLETED', 'FAILED')
+        status IN ('PENDING_TRIAGE', 'TRIAGING', 'READY_FOR_AGENTS', 'ANALYZING', 'VERIFYING', 'REPORTING', 'DETECTION_ENGINEERING', 'COMPLETED', 'FAILED')
     ),
     CONSTRAINT chk_analysis_llm_profile CHECK (
         llm_profile IN ('local', 'claude', 'gemini')
@@ -193,6 +193,7 @@ CREATE TABLE IF NOT EXISTS reports (
     executive_summary TEXT NOT NULL,
     tactics_techniques JSONB NOT NULL DEFAULT '[]'::jsonb,
     indicators_of_compromise JSONB NOT NULL DEFAULT '[]'::jsonb,
+    detection_rules JSONB NOT NULL DEFAULT '{}'::jsonb,
     skeptic_critique JSONB NOT NULL DEFAULT '{}'::jsonb,
     artifact_graph_snapshot JSONB NOT NULL DEFAULT '{}'::jsonb,
     knowledge_graph_snapshot JSONB NOT NULL DEFAULT '{}'::jsonb,
@@ -212,3 +213,4 @@ CREATE INDEX IF NOT EXISTS idx_reports_analysis_id ON reports (analysis_id);
 CREATE INDEX IF NOT EXISTS idx_reports_verdict ON reports (verdict);
 CREATE INDEX IF NOT EXISTS idx_reports_tactics_gin ON reports USING gin (tactics_techniques);
 CREATE INDEX IF NOT EXISTS idx_reports_ioc_gin ON reports USING gin (indicators_of_compromise);
+CREATE INDEX IF NOT EXISTS idx_reports_detection_rules_gin ON reports USING gin (detection_rules);

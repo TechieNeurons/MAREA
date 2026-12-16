@@ -29,6 +29,7 @@ class AnalysisStatus(str, Enum):
     ANALYZING = "ANALYZING"
     VERIFYING = "VERIFYING"
     REPORTING = "REPORTING"
+    DETECTION_ENGINEERING = "DETECTION_ENGINEERING"
     COMPLETED = "COMPLETED"
     FAILED = "FAILED"
 
@@ -111,6 +112,39 @@ class EvidenceAnchor(BaseModel):
     description: Optional[str] = Field(
         default=None,
         description="Human-readable context or explanation of the finding"
+    )
+
+
+class TacticTechniqueItem(BaseModel):
+    """
+    Structured MITRE ATT&CK technique mapping with confidence rating and concrete static evidence anchor.
+    Fully backward-compatible with legacy JSON records via sensible defaults.
+    """
+    model_config = ConfigDict(extra="ignore")
+
+    tactic: str = Field(
+        default="Execution",
+        description="MITRE ATT&CK tactic (e.g. Execution, Defense Evasion, Persistence)"
+    )
+    technique_id: str = Field(
+        default="T1059",
+        description="MITRE ATT&CK technique or sub-technique ID (e.g. T1055.012, T1027.002, T1518.001)"
+    )
+    technique_name: str = Field(
+        default="",
+        description="Descriptive name of the MITRE ATT&CK technique"
+    )
+    description: str = Field(
+        default="",
+        description="Specific contextual description of the observed behavior"
+    )
+    confidence: str = Field(
+        default="medium",
+        description="Confidence level: 'high' | 'medium' | 'low'"
+    )
+    evidence_anchor: Optional[EvidenceAnchor] = Field(
+        default=None,
+        description="Optional static evidence anchor linking finding to artifact UUID, address/offset, and snippet"
     )
 
 
@@ -256,8 +290,9 @@ class ReportRead(BaseModel):
     confidence_score: float
     summary: str
     executive_summary: str
-    tactics_techniques: List[Dict[str, Any]] = Field(default_factory=list)
+    tactics_techniques: List[TacticTechniqueItem] = Field(default_factory=list)
     indicators_of_compromise: List[Dict[str, Any]] = Field(default_factory=list)
+    detection_rules: Dict[str, Any] = Field(default_factory=dict)
     skeptic_critique: Dict[str, Any] = Field(default_factory=dict)
     artifact_graph_snapshot: Dict[str, Any] = Field(default_factory=dict)
     knowledge_graph_snapshot: Dict[str, Any] = Field(default_factory=dict)

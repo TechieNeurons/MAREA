@@ -17,6 +17,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.agents.detection_engineer import run_detection_engineer
 from app.agents.llm_client import LLMMessage, call_llm
 from app.agents.prompts import (
     GHIDRA_WORKER_SYSTEM_PROMPT,
@@ -34,6 +35,7 @@ from app.db.models import (
     GhidraAnnotationType,
     KnowledgeNodeType,
     LLMProfile,
+    TacticTechniqueItem,
     VerdictEnum,
 )
 from app.db.orm import (
@@ -499,7 +501,66 @@ async def run_orchestrator(analysis_id: UUID, db: AsyncSession) -> None:
             "executive_summary",
             f"Static multi-agent analysis determined sample '{analysis.sample_name}' is {verdict_enum.value}."
         )
-        tactics = reporter_output.get("tactics_techniques", [])
+        raw_tactics = reporter_output.get("tactics_techniques", [])
+        dismissed_techniques = skeptic_critique.get("dismissed_techniques", []) if isinstance(skeptic_critique, dict) else []
+        tactics: List[Dict[str, Any]] = []
+
+        root_art_id = str(analysis.artifacts[0].id) if analysis.artifacts else None
+
+        for item in raw_tactics:
+            if not isinstance(item, dict):
+                continue
+            tech_id = str(item.get("technique_id", "")).strip().upper()
+            tech_name = str(item.get("technique_name", "")).strip().lower()
+
+            # Exclude if dismissed by Skeptic as benign compiler/CRT boilerplate
+            is_dismissed = False
+            for d in dismissed_techniques:
+                d_str = str(d).upper()
+                if tech_id and tech_id in d_str:
+                    is_dismissed = True
+                    break
+                if tech_name and tech_name in d_str.lower():
+                    is_dismissed = True
+                    break
+            if is_dismissed:
+                logger.info(f"Filtering out technique {tech_id} ({tech_name}) dismissed by Skeptic: {dismissed_techniques}")
+                continue
+
+            # Ensure evidence anchor has valid UUID and fields if present
+            anchor_data = item.get("evidence_anchor")
+            valid_anchor: Optional[Dict[str, Any]] = None
+            if isinstance(anchor_data, dict):
+                try:
+                    art_id_val = anchor_data.get("artifact_id")
+                    if art_id_val:
+                        UUID(str(art_id_val))
+                    elif root_art_id:
+                        art_id_val = root_art_id
+                    
+                    if art_id_val and anchor_data.get("address_or_offset") and anchor_data.get("snippet"):
+                        valid_anchor = {
+                            "artifact_id": str(art_id_val),
+                            "address_or_offset": str(anchor_data["address_or_offset"]),
+                            "snippet": str(anchor_data["snippet"]),
+                            "description": anchor_data.get("description"),
+                        }
+                except Exception:
+                    valid_anchor = None
+
+            conf = str(item.get("confidence", "medium")).lower()
+            if conf not in ("high", "medium", "low"):
+                conf = "medium"
+
+            tactics.append({
+                "tactic": str(item.get("tactic", "Execution")),
+                "technique_id": str(item.get("technique_id", "T1059")),
+                "technique_name": str(item.get("technique_name", "")),
+                "description": str(item.get("description", "")),
+                "confidence": conf,
+                "evidence_anchor": valid_anchor,
+            })
+
         iocs = reporter_output.get("indicators_of_compromise", [])
         mermaid_code = reporter_output.get("mermaid_diagram") or (
             "flowchart TD\n    A[Ingest Sample] --> B[Static Triage]\n    B --> C[Agent Analysis]\n    C --> D[Final Verdict]"
@@ -516,6 +577,26 @@ async def run_orchestrator(analysis_id: UUID, db: AsyncSession) -> None:
             "mermaid_diagram": mermaid_code,
         }
 
+        # 7. Detection Engineering Phase: DetectionEngineer
+        analysis.status = AnalysisStatus.DETECTION_ENGINEERING.value
+        await db.commit()
+        await sse_manager.publish(
+            analysis_id_str,
+            "status_change",
+            {"status": AnalysisStatus.DETECTION_ENGINEERING.value, "analysis_id": analysis_id_str},
+        )
+
+        detection_rules = await run_detection_engineer(
+            analysis=analysis,
+            verdict=verdict_enum.value,
+            confidence=confidence,
+            triage_summary=triage_summary,
+            tactics_techniques=tactics,
+            indicators_of_compromise=iocs,
+            knowledge_nodes=analysis.knowledge_nodes,
+            profile=profile,
+        )
+
         report = ReportModel(
             analysis_id=analysis_id,
             verdict=verdict_enum.value,
@@ -524,6 +605,7 @@ async def run_orchestrator(analysis_id: UUID, db: AsyncSession) -> None:
             executive_summary=exec_summary,
             tactics_techniques=tactics,
             indicators_of_compromise=iocs,
+            detection_rules=detection_rules,
             skeptic_critique=skeptic_critique,
             artifact_graph_snapshot=artifact_snapshot,
             knowledge_graph_snapshot=knowledge_snapshot,
@@ -531,7 +613,7 @@ async def run_orchestrator(analysis_id: UUID, db: AsyncSession) -> None:
         )
         db.add(report)
 
-        # 7. Final Completion
+        # 8. Final Completion
         analysis.status = AnalysisStatus.COMPLETED.value
         await db.commit()
         await db.refresh(report)

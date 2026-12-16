@@ -11,7 +11,7 @@ from typing import Dict, List, Optional
 from uuid import UUID
 
 from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, Query, UploadFile, status
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from sqlalchemy import desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -743,4 +743,83 @@ async def download_analysis_report_pdf(
             "Content-Disposition": f'attachment; filename="MAREA_Report_{analysis.sample_sha256[:8]}.pdf"'
         }
     )
+
+
+@router.get(
+    "/api/v1/analyses/{analysis_id}/rules/yara",
+    tags=["Detection Engineering"],
+    summary="Download the generated YARA rule as a .yar file",
+)
+async def download_yara_rule(
+    analysis_id: UUID,
+    db: AsyncSession = Depends(get_db),
+):
+    stmt = (
+        select(ReportModel, AnalysisModel.sample_sha256)
+        .join(AnalysisModel, ReportModel.analysis_id == AnalysisModel.id)
+        .where(ReportModel.analysis_id == analysis_id)
+    )
+    res = await db.execute(stmt)
+    row = res.first()
+    if not row:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Report or analysis not found.",
+        )
+    report, sample_sha256 = row
+    detection_rules = report.detection_rules or {}
+    yara_rule_data = detection_rules.get("yara", {})
+    if not yara_rule_data.get("applicable", False) or not yara_rule_data.get("rule"):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="YARA rule is not applicable or not available for this analysis.",
+        )
+
+    rule_content = yara_rule_data["rule"]
+    filename = f"MAREA_{sample_sha256[:8]}.yar"
+    return Response(
+        content=rule_content,
+        media_type="text/plain; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@router.get(
+    "/api/v1/analyses/{analysis_id}/rules/sigma",
+    tags=["Detection Engineering"],
+    summary="Download the generated Sigma rule as a .yml file",
+)
+async def download_sigma_rule(
+    analysis_id: UUID,
+    db: AsyncSession = Depends(get_db),
+):
+    stmt = (
+        select(ReportModel, AnalysisModel.sample_sha256)
+        .join(AnalysisModel, ReportModel.analysis_id == AnalysisModel.id)
+        .where(ReportModel.analysis_id == analysis_id)
+    )
+    res = await db.execute(stmt)
+    row = res.first()
+    if not row:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Report or analysis not found.",
+        )
+    report, sample_sha256 = row
+    detection_rules = report.detection_rules or {}
+    sigma_rule_data = detection_rules.get("sigma", {})
+    if not sigma_rule_data.get("applicable", False) or not sigma_rule_data.get("rule"):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Sigma rule is not applicable or not available for this analysis.",
+        )
+
+    rule_content = sigma_rule_data["rule"]
+    filename = f"MAREA_{sample_sha256[:8]}.yml"
+    return Response(
+        content=rule_content,
+        media_type="text/yaml; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
 

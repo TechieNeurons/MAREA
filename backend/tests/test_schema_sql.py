@@ -30,6 +30,7 @@ def test_schema_sql_exists_and_contains_required_tables():
     assert "chk_analysis_verdict" in content
     assert "chk_artifact_edge_type" in content
     assert "'EXTRACTED_FROM_ARCHIVE'" in content
+    assert "'DETECTION_ENGINEERING'" in content
     assert "chk_knowledge_node_type" in content
     assert "chk_knowledge_edge_type" in content
     assert "chk_ghidra_annotation_type" in content
@@ -47,3 +48,4 @@ def test_schema_sql_exists_and_contains_required_tables():
     assert "USING gin (evidence)" in content
     assert "USING gin (tactics_techniques)" in content
     assert "USING gin (indicators_of_compromise)" in content
+    assert "USING gin (detection_rules)" in content

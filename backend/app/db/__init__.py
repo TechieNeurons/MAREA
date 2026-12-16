@@ -32,6 +32,7 @@ from app.db.models import (
     KnowledgeNodeType,
     LLMProfile,
     ReportRead,
+    TacticTechniqueItem,
     VerdictEnum,
 )
 from app.db.orm import (
@@ -66,6 +67,7 @@ __all__ = [
     "GhidraAnnotationType",
     "AnnotationStatus",
     "EvidenceAnchor",
+    "TacticTechniqueItem",
     "ArtifactRead",
     "ArtifactNodeRead",
     "ArtifactTreeNode",

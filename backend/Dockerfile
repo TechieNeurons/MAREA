@@ -12,6 +12,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
     gcc \
     g++ \
+    libssl-dev \
     libpq-dev \
     libmagic1 \
     libpango-1.0-0 \

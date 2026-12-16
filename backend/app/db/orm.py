@@ -419,6 +419,11 @@ class ReportModel(Base):
         nullable=False,
         default=list
     )
+    detection_rules: Mapped[Dict[str, Any]] = mapped_column(
+        JSON_TYPE,
+        nullable=False,
+        default=dict
+    )
     skeptic_critique: Mapped[Dict[str, Any]] = mapped_column(
         JSON_TYPE,
         nullable=False,

@@ -321,6 +321,36 @@ async def test_full_multi_agent_orchestration_loop(test_session: AsyncSession):
                 ],
             }
 
+        if role == "detection_engineer":
+            return {
+                "yara": {
+                    "applicable": True,
+                    "reason": "Distinctive XOR string decryption pattern identified.",
+                    "rule": "rule Trojan_Custom_Dropper { strings: $s = \"VirtualAlloc\" condition: $s }",
+                },
+                "sigma": {
+                    "applicable": False,
+                    "reason": "No host persistence or service installation behaviors observed.",
+                    "rule": None,
+                },
+                "edr": {
+                    "applicable": True,
+                    "query_type": "KQL",
+                    "reason": "Process injection sequence via VirtualAlloc.",
+                    "rule": "DeviceProcessEvents | where FileName == 'trojan_dropper.exe'",
+                },
+                "suricata": {
+                    "applicable": False,
+                    "reason": "No concrete network indicators extracted during static analysis",
+                    "rule": None,
+                },
+                "waf": {
+                    "applicable": False,
+                    "reason": "No concrete network indicators extracted during static analysis",
+                    "rule": None,
+                },
+            }
+
         return {}
 
     # Mock GhidraBridge and PythonSandboxWorker
@@ -338,6 +368,7 @@ async def test_full_multi_agent_orchestration_loop(test_session: AsyncSession):
         }
 
     with patch("app.agents.orchestrator.call_llm", side_effect=mock_call_llm), \
+         patch("app.agents.detection_engineer.call_llm", side_effect=mock_call_llm), \
          patch("app.workers.ghidra_bridge.GhidraBridge.decompile", side_effect=mock_decompile), \
          patch("app.workers.ghidra_bridge.GhidraBridge.annotate_and_export", side_effect=mock_annotate_and_export), \
          patch("app.workers.python_sandbox.PythonSandboxWorker.execute_script", side_effect=mock_execute_script):
@@ -377,6 +408,10 @@ async def test_full_multi_agent_orchestration_loop(test_session: AsyncSession):
     assert len(analysis.report.tactics_techniques) >= 1
     assert len(analysis.report.indicators_of_compromise) >= 1
     assert analysis.report.gzf_export_path is not None
+    assert analysis.report.detection_rules is not None
+    assert "yara" in analysis.report.detection_rules
+    assert analysis.report.detection_rules["yara"]["applicable"] is True
+    assert analysis.report.detection_rules["suricata"]["applicable"] is False
 
 
 @pytest.mark.asyncio

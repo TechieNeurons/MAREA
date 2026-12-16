@@ -79,15 +79,63 @@ HTML_TEMPLATE = """
     <div class="section">
         <h2>MITRE ATT&CK Tactics & Techniques</h2>
         <table class="data-table">
-            <tr><th>Tactic</th><th>Technique</th><th>Description</th></tr>
+            <tr>
+                <th style="width: 15%;">Tactic</th>
+                <th style="width: 25%;">Technique</th>
+                <th style="width: 10%;">Confidence</th>
+                <th style="width: 25%;">Description</th>
+                <th style="width: 25%;">Evidence Anchor</th>
+            </tr>
             {% for t in report.tactics_techniques %}
             <tr>
-                <td>{{ t.tactic | default('N/A') }}</td>
-                <td>{{ t.technique_id | default('N/A') }} - {{ t.technique_name | default('N/A') }}</td>
+                <td><strong>{{ t.tactic | default('N/A') }}</strong></td>
+                <td><code>{{ t.technique_id | default('N/A') }}</code><br>{{ t.technique_name | default('N/A') }}</td>
+                <td>
+                    <span style="text-transform: uppercase; font-size: 10px; font-weight: bold; color: {% if t.confidence == 'high' %}#b91c1c{% elif t.confidence == 'medium' %}#b45309{% else %}#4b5563{% endif %};">
+                        {{ t.confidence | default('medium') }}
+                    </span>
+                </td>
                 <td>{{ t.description | default('N/A') }}</td>
+                <td>
+                    {% if t.evidence_anchor %}
+                        <code>{{ t.evidence_anchor.address_or_offset }}</code>
+                        {% if t.evidence_anchor.snippet %}
+                            <pre class="pre-wrap" style="margin-top: 4px; padding: 4px; font-size: 9px; max-height: 80px; overflow: hidden;">{{ t.evidence_anchor.snippet }}</pre>
+                        {% endif %}
+                    {% else %}
+                        <span style="color: #9ca3af;">—</span>
+                    {% endif %}
+                </td>
             </tr>
             {% endfor %}
         </table>
+    </div>
+    {% endif %}
+
+    {% if report.detection_rules %}
+    <div class="section page-break">
+        <h2>Detection Engineering Rules (YARA, Sigma, EDR, Suricata, WAF)</h2>
+        {% for engine, data in report.detection_rules.items() %}
+        <div style="margin-bottom: 16px; border: 1px solid #d1d5db; border-radius: 4px; padding: 10px; background: #ffffff;">
+            <div style="margin-bottom: 6px;">
+                <strong style="text-transform: uppercase; font-size: 13px; color: #1e3a8a;">{{ engine }}</strong>
+                {% if data.applicable %}
+                    <span style="font-size: 10px; background-color: #dcfce7; color: #15803d; padding: 2px 6px; border-radius: 4px; font-weight: bold; margin-left: 8px;">APPLICABLE</span>
+                    {% if engine == 'yara' and data.validated %}
+                        <span style="font-size: 10px; background-color: #dbeafe; color: #1d4ed8; padding: 2px 6px; border-radius: 4px; font-weight: bold; margin-left: 4px;">VERIFIED VIA YARA-PYTHON</span>
+                    {% endif %}
+                {% else %}
+                    <span style="font-size: 10px; background-color: #f3f4f6; color: #6b7280; padding: 2px 6px; border-radius: 4px; margin-left: 8px;">NOT APPLICABLE</span>
+                {% endif %}
+            </div>
+            <div style="font-size: 11px; color: #4b5563; margin-bottom: 6px;">
+                <strong>Reason:</strong> {{ data.reason }}
+            </div>
+            {% if data.applicable and data.rule %}
+                <pre class="pre-wrap" style="background: #0f172a; color: #f8fafc; padding: 8px; border-radius: 4px; font-size: 10px; margin: 0;">{{ data.rule }}</pre>
+            {% endif %}
+        </div>
+        {% endfor %}
     </div>
     {% endif %}
     

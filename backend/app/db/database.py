@@ -115,12 +115,18 @@ async def init_db() -> None:
                         "CREATE INDEX IF NOT EXISTS idx_artifacts_triage_metadata_gin ON artifacts USING gin (triage_metadata);"
                     ))
                     await conn.execute(text(
+                        "ALTER TABLE reports ADD COLUMN IF NOT EXISTS detection_rules JSONB NOT NULL DEFAULT '{}'::jsonb;"
+                    ))
+                    await conn.execute(text(
+                        "CREATE INDEX IF NOT EXISTS idx_reports_detection_rules_gin ON reports USING gin (detection_rules);"
+                    ))
+                    await conn.execute(text(
                         """
                         DO $$
                         BEGIN
                             ALTER TABLE analyses DROP CONSTRAINT IF EXISTS chk_analysis_status;
                             ALTER TABLE analyses ADD CONSTRAINT chk_analysis_status CHECK (
-                                status IN ('PENDING_TRIAGE', 'TRIAGING', 'READY_FOR_AGENTS', 'ANALYZING', 'VERIFYING', 'REPORTING', 'COMPLETED', 'FAILED')
+                                status IN ('PENDING_TRIAGE', 'TRIAGING', 'READY_FOR_AGENTS', 'ANALYZING', 'VERIFYING', 'REPORTING', 'DETECTION_ENGINEERING', 'COMPLETED', 'FAILED')
                             );
                             ALTER TABLE artifacts DROP CONSTRAINT IF EXISTS chk_artifact_edge_type;
                             ALTER TABLE artifacts ADD CONSTRAINT chk_artifact_edge_type CHECK (
