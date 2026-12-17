@@ -80,12 +80,17 @@ class KnowledgeEdgeType(str, Enum):
     STORES_HANDLE = "STORES_HANDLE"
     IMPLEMENTS_TECHNIQUE = "IMPLEMENTS_TECHNIQUE"
     ASSOCIATED_WITH = "ASSOCIATED_WITH"
+    DROPS = "DROPS"
+    INJECTS_INTO = "INJECTS_INTO"
+    PRECEDES = "PRECEDES"
+    TRIGGERS = "TRIGGERS"
 
 
 class AnalysisEventType(str, Enum):
     STATUS_CHANGE = "status_change"
     AGENT_STEP = "agent_step"
     AGENT_OUTPUT = "agent_output"
+    AGENT_LOG = "agent_log"
     TOOL_CALL = "tool_call"
     TOOL_RESULT = "tool_result"
     ERROR = "error"

@@ -92,6 +92,13 @@ class PythonSandboxWorker:
             # Write target slice
             slice_path = in_path / "slice.bin"
             slice_path.write_bytes(slice_data)
+
+            # Also provide the complete artifact file at /in/target.bin
+            try:
+                target_path = in_path / "target.bin"
+                target_path.write_bytes(storage_path.read_bytes())
+            except Exception as copy_err:
+                logger.debug(f"Could not mirror target.bin: {copy_err}")
             
             # Write script
             script_path = in_path / "script.py"
@@ -122,6 +129,7 @@ class PythonSandboxWorker:
                     Path("/in").mkdir(parents=True, exist_ok=True)
                     Path("/out").mkdir(parents=True, exist_ok=True)
                     (Path("/in") / "slice.bin").write_bytes(slice_data)
+                    (Path("/in") / "target.bin").write_bytes(storage_path.read_bytes())
                     (Path("/in") / "script.py").write_text(script_code, encoding="utf-8")
                 except Exception as map_err:
                     logger.debug(f"Could not map root /in and /out: {map_err}")

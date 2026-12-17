@@ -82,10 +82,13 @@ def format_triage_summary(artifact: Optional[ArtifactModel]) -> Dict[str, Any]:
 
     imports_summary = {}
     for imp in fd.get("imports", []):
-        dll = imp.get("dll", "")
-        funcs = [f.get("name") for f in imp.get("functions", []) if f.get("name")]
-        if dll:
-            imports_summary[dll] = funcs[:25]
+        if isinstance(imp, dict):
+            dll = imp.get("dll", "")
+            funcs = [f.get("name") for f in imp.get("functions", []) if isinstance(f, dict) and f.get("name")]
+            if dll:
+                imports_summary[dll] = funcs[:25]
+        elif isinstance(imp, str) and imp.strip():
+            imports_summary[imp.strip()] = []
 
     headers = fd.get("headers", {})
     opt_hdr = headers.get("optional_header", {})
@@ -141,34 +144,70 @@ def resolve_slice_offset(arg_offset: Any, target: str, triage_summary: Dict[str,
     return val
 
 
+ALLOWED_EVENT_TYPES = {
+    AnalysisEventType.STATUS_CHANGE.value,
+    AnalysisEventType.AGENT_STEP.value,
+    AnalysisEventType.AGENT_OUTPUT.value,
+    AnalysisEventType.AGENT_LOG.value,
+    AnalysisEventType.TOOL_CALL.value,
+    AnalysisEventType.TOOL_RESULT.value,
+    AnalysisEventType.ERROR.value,
+}
+
+
 def select_primary_target_artifact(artifacts: List[ArtifactModel]) -> Optional[ArtifactModel]:
     """
     Selects the primary target artifact for reverse engineering and decompilation.
-    When ROOT is an archive (e.g. ZIP), targets the first executable child artifact (PE or ELF).
+    When ROOT is an archive (e.g. ZIP), targets the primary executable child artifact (PE, ELF, .NET).
+    Never returns the archive container if extracted child artifacts exist.
     """
     if not artifacts:
         return None
 
-    root = artifacts[0]
+    # Identify true root artifact
+    root = next(
+        (a for a in artifacts if getattr(a, "artifact_index", None) == 0 or getattr(a, "edge_type", None) == "ROOT"),
+        artifacts[0],
+    )
     root_type = f"{root.file_type or ''} {root.mime_type or ''} {(root.triage_metadata or {}).get('format', '')}".upper()
-    is_root_archive = any(t in root_type for t in ("ZIP", "ARCHIVE", "TAR", "7Z", "COMPRESSED"))
+    orig_fn = str((root.metadata_json or {}).get("original_filename", "")).lower()
+    is_root_archive = any(t in root_type for t in ("ZIP", "ARCHIVE", "TAR", "7Z", "COMPRESSED", "GZIP")) or any(
+        orig_fn.endswith(ext) for ext in (".zip", ".7z", ".tar", ".gz", ".rar")
+    )
 
     if is_root_archive:
+        # 1. Search children for executable / binary payloads
         for art in artifacts:
             if art.id == root.id:
                 continue
             art_type = f"{art.file_type or ''} {art.mime_type or ''} {(art.triage_metadata or {}).get('format', '')}".upper()
-            if any(t in art_type for t in ("PE", "ELF", "DOSEXEC", "EXECUTABLE")):
+            fn = str((art.metadata_json or {}).get("original_filename", "")).lower()
+            if any(t in art_type for t in ("PE", "ELF", "DOSEXEC", "EXECUTABLE", "DOTNET", "CLR")) or fn.endswith(
+                (".exe", ".dll", ".elf", ".bin")
+            ):
+                return art
+
+        # 2. Search children for scripts or documents
+        for art in artifacts:
+            if art.id == root.id:
+                continue
+            art_type = f"{art.file_type or ''} {art.mime_type or ''} {(art.triage_metadata or {}).get('format', '')}".upper()
+            if any(t in art_type for t in ("SCRIPT", "OFFICE_DOC", "PDF")):
+                return art
+
+        # 3. Fallback to any non-root child artifact if available
+        for art in artifacts:
+            if art.id != root.id:
                 return art
 
     # Check if root itself is PE or ELF
-    if any(t in root_type for t in ("PE", "ELF", "DOSEXEC", "EXECUTABLE")):
+    if any(t in root_type for t in ("PE", "ELF", "DOSEXEC", "EXECUTABLE", "DOTNET", "CLR")):
         return root
 
     # Search all artifacts for PE/ELF
     for art in artifacts:
         art_type = f"{art.file_type or ''} {art.mime_type or ''} {(art.triage_metadata or {}).get('format', '')}".upper()
-        if any(t in art_type for t in ("PE", "ELF", "DOSEXEC", "EXECUTABLE")):
+        if any(t in art_type for t in ("PE", "ELF", "DOSEXEC", "EXECUTABLE", "DOTNET", "CLR")):
             return art
 
     return root
@@ -198,25 +237,50 @@ class EventRecorder:
         message: str = "",
         payload: Optional[Dict[str, Any]] = None,
     ):
-        self._seq += 1
         data = payload.copy() if payload else {}
+
+        # Defensive check: remap unknown event types to standard agent_step
+        if event_type not in ALLOWED_EVENT_TYPES:
+            logger.warning(
+                f"Unknown event_type '{event_type}' emitted by agent '{agent}' for analysis {self.analysis_id}. "
+                f"Remapping to '{AnalysisEventType.AGENT_STEP.value}'."
+            )
+            data["original_event_type"] = event_type
+            event_type = AnalysisEventType.AGENT_STEP.value
+
+        self._seq += 1
         if agent and "agent" not in data:
             data["agent"] = agent
         data["seq"] = self._seq
         if message and "message" not in data and "action" not in data:
             data["message"] = message
 
-        ev = AnalysisEventModel(
-            analysis_id=self.analysis_id,
-            seq=self._seq,
-            event_type=event_type,
-            agent=agent,
-            message=message,
-            payload=data,
-        )
-        self.db.add(ev)
-        await self.db.commit()
-        await sse_manager.publish(str(self.analysis_id), event_type, data)
+        try:
+            ev = AnalysisEventModel(
+                analysis_id=self.analysis_id,
+                seq=self._seq,
+                event_type=event_type,
+                agent=agent,
+                message=message,
+                payload=data,
+            )
+            self.db.add(ev)
+            await self.db.commit()
+        except Exception as persist_err:
+            logger.error(
+                f"Failed to persist analysis event seq {self._seq} ({event_type}) for analysis {self.analysis_id}: {persist_err}. "
+                "Swallowing telemetry error to protect analysis pipeline completion.",
+                exc_info=True,
+            )
+            try:
+                await self.db.rollback()
+            except Exception:
+                pass
+
+        try:
+            await sse_manager.publish(str(self.analysis_id), event_type, data)
+        except Exception as sse_err:
+            logger.warning(f"Failed to publish SSE event for analysis {self.analysis_id}: {sse_err}")
 
 
 def sanitize_or_build_mermaid_diagram(
@@ -225,6 +289,7 @@ def sanitize_or_build_mermaid_diagram(
     target_artifact: Optional[ArtifactModel],
     tactics: List[Dict[str, Any]],
     iocs: List[Dict[str, Any]],
+    sample_name: Optional[str] = None,
 ) -> str:
     """
     Validates and sanitizes Mermaid flowchart syntax to guarantee error-free rendering.
@@ -248,13 +313,14 @@ def sanitize_or_build_mermaid_diagram(
             return "\n".join(lines)
 
     # Deterministic sequential fallback
+    s_name = sample_name or getattr(analysis, "sample_name", "") or "Sample"
     target_name = (target_artifact.file_type or "Executable") if target_artifact else "Binary Payload"
     c2_domain = next((ioc.get("value") for ioc in iocs if ioc.get("type") in ("Domain", "URL")), "Active C2 / Network")
     technique_str = ", ".join(t.get("technique_id", "") for t in tactics[:2] if t.get("technique_id")) or "Execution & Defense Evasion"
 
     return (
         "flowchart TD\n"
-        f'    A["1. Ingestion & Triage: {analysis.sample_name[:32]}"] --> B["2. Payload Identification: {target_name}"]\n'
+        f'    A["1. Ingestion & Triage: {s_name[:32]}"] --> B["2. Payload Identification: {target_name}"]\n'
         f'    B --> C["3. API Resolution & Evasion: {technique_str}"]\n'
         f'    C --> D["4. Core Malicious Execution Routine"]\n'
         f'    D --> E["5. Persistence & Defense Evasion Mechanisms"]\n'
@@ -269,92 +335,303 @@ async def ensure_connected_execution_flow(
 ):
     """
     Guarantees structured, ordered behavioral execution nodes connected by explicit directional edges.
-    Anchors capabilities, IOCs, and decompiled functions to the execution stages.
+    Generates real, sample-specific execution steps grounded in observed findings (APIs, IOCs, decompiled
+    routines, child payloads) rather than fabricating generic placeholders.
     """
-    stmt = select(KnowledgeNodeModel).where(
-        KnowledgeNodeModel.analysis_id == analysis.id,
-        KnowledgeNodeModel.node_type == KnowledgeNodeType.EXECUTION_STEP.value,
-    )
-    existing_steps = (await db.execute(stmt)).scalars().all()
-    if existing_steps:
-        return
-
-    steps_def = [
-        (1, "Step 1: Sample Ingestion & Triage", "Deterministic static profile and format identification", "INGEST"),
-        (2, "Step 2: Payload Extraction & Deobfuscation", "Unpacking, deobfuscation, and string decoding", "DEOBFUSCATE"),
-        (3, "Step 3: Dynamic API Resolution & Evasion", "Resolving dynamic Win32 APIs and anti-analysis evasion", "RESOLVE_API"),
-        (4, "Step 4: Payload Execution & Persistence", "Executing malicious payload and establishing host persistence", "EXECUTE"),
-        (5, "Step 5: Command Execution & Network C2", "Outbound network beaconing, command execution, and exfiltration", "C2"),
-    ]
-
-    step_nodes: List[KnowledgeNodeModel] = []
-    art_id = str(target_artifact.id) if target_artifact else str(analysis.id)
-
-    for order, label, desc, action in steps_def:
-        node = KnowledgeNodeModel(
-            analysis_id=analysis.id,
-            node_type=KnowledgeNodeType.EXECUTION_STEP.value,
-            label=label,
-            properties={"step_order": order, "action": action, "description": desc},
-            evidence={
-                "artifact_id": art_id,
-                "address_or_offset": f"step:{order}",
-                "snippet": f"{label} - {desc}",
-                "description": desc,
-            },
+    try:
+        stmt = select(KnowledgeNodeModel).where(
+            KnowledgeNodeModel.analysis_id == analysis.id,
+            KnowledgeNodeModel.node_type == KnowledgeNodeType.EXECUTION_STEP.value,
         )
-        db.add(node)
-        step_nodes.append(node)
+        existing_steps = (await db.execute(stmt)).scalars().all()
+        if existing_steps:
+            return
 
-    await db.flush()
-
-    # Connect sequential steps with directional edges
-    step_edge_types = [
-        KnowledgeEdgeType.CALLS.value,
-        KnowledgeEdgeType.DECODES.value,
-        KnowledgeEdgeType.SPAWNS.value,
-        KnowledgeEdgeType.CONNECTS_TO.value,
-    ]
-    for i in range(len(step_nodes) - 1):
-        edge = KnowledgeEdgeModel(
-            analysis_id=analysis.id,
-            source_node_id=step_nodes[i].id,
-            target_node_id=step_nodes[i+1].id,
-            edge_type=step_edge_types[i],
-            properties={"flow_type": "sequential_execution", "order": i + 1},
+        all_nodes_stmt = select(KnowledgeNodeModel).where(
+            KnowledgeNodeModel.analysis_id == analysis.id,
+            KnowledgeNodeModel.node_type != KnowledgeNodeType.EXECUTION_STEP.value,
         )
-        db.add(edge)
+        other_nodes = (await db.execute(all_nodes_stmt)).scalars().all()
 
-    # Anchor other knowledge nodes to the appropriate execution step
-    all_nodes_stmt = select(KnowledgeNodeModel).where(
-        KnowledgeNodeModel.analysis_id == analysis.id,
-        KnowledgeNodeModel.node_type != KnowledgeNodeType.EXECUTION_STEP.value,
-    )
-    other_nodes = (await db.execute(all_nodes_stmt)).scalars().all()
+        stmt_df = select(DecompiledFunctionModel).where(
+            DecompiledFunctionModel.analysis_id == analysis.id
+        )
+        decompiled_fns = (await db.execute(stmt_df)).scalars().all()
 
-    for kn in other_nodes:
-        nt = kn.node_type
-        lbl = kn.label.lower()
-        if nt == KnowledgeNodeType.ANTI_ANALYSIS.value or "deobfus" in lbl or "xor" in lbl or "entropy" in lbl:
-            target_step_idx = 1
-        elif "api" in lbl or "resolve" in lbl or "crypto" in lbl or nt == KnowledgeNodeType.CRYPTO_ROUTINE.value:
-            target_step_idx = 2
-        elif "persist" in lbl or "inject" in lbl or "spawn" in lbl or "run" in lbl or "registry" in lbl:
-            target_step_idx = 3
-        elif nt == KnowledgeNodeType.IOC.value or "c2" in lbl or "url" in lbl or "domain" in lbl or "ip" in lbl or "command" in lbl:
-            target_step_idx = 4
-        else:
-            target_step_idx = 3
+        triage_meta = target_artifact.triage_metadata or {} if target_artifact else {}
+        format_details = triage_meta.get("format_details", {})
+        strings_and_iocs = triage_meta.get("strings_and_iocs", {})
+        entropy_data = triage_meta.get("entropy", {})
+        imports = format_details.get("imports", [])
+        entry_point = format_details.get("entry_point") or "0x0"
 
-        db.add(KnowledgeEdgeModel(
-            analysis_id=analysis.id,
-            source_node_id=step_nodes[target_step_idx].id,
-            target_node_id=kn.id,
-            edge_type=KnowledgeEdgeType.ASSOCIATED_WITH.value,
-            properties={"relation": "anchored_finding"},
+        # Explicitly query artifacts to prevent lazy-load greenlet IO errors
+        stmt_arts = select(ArtifactModel).where(ArtifactModel.analysis_id == analysis.id)
+        all_artifacts = (await db.execute(stmt_arts)).scalars().all()
+
+        # Check for child artifacts
+        child_artifacts = [
+            a for a in all_artifacts
+            if a.parent_artifact_id is not None or a.artifact_index > 0
+        ]
+
+        # Check for crypto/decryption routines
+        crypto_nodes = [
+            kn for kn in other_nodes
+            if kn.node_type == KnowledgeNodeType.CRYPTO_ROUTINE.value
+            or any(k in kn.label.lower() for k in ("deobfus", "xor", "rc4", "aes", "decrypt", "decode"))
+        ]
+
+        # Check for dynamic APIs and anti-analysis
+        dyn_api_imports = [
+            imp for imp in imports
+            if any(k.lower() in imp.lower() for k in ("loadlibrary", "getprocaddress", "ldrgetprocedureaddress", "ldrloaddll"))
+        ]
+        anti_imports = [
+            imp for imp in imports
+            if any(k.lower() in imp.lower() for k in ("isdebuggerpresent", "checkremotedebuggerpresent", "gettickcount", "queryperformancecounter", "outputdebugstring"))
+        ]
+        api_nodes = [
+            kn for kn in other_nodes
+            if any(k.lower() in kn.label.lower() for k in ("dynamic api", "loadlibrary", "getprocaddress", "resolv"))
+        ]
+        anti_nodes = [
+            kn for kn in other_nodes
+            if kn.node_type == KnowledgeNodeType.ANTI_ANALYSIS.value
+            or any(k.lower() in kn.label.lower() for k in ("anti", "evasion", "debug", "sandbox"))
+        ]
+
+        # Check for execution / persistence / injection
+        exec_imports = [
+            imp for imp in imports
+            if any(k.lower() in imp.lower() for k in ("createprocess", "shellexecute", "winexec", "virtualallocex", "writeprocessmemory", "createremotethread", "regsetvalue", "regcreatekey", "openprocess", "wscript.shell"))
+        ]
+        suspicious_cmds = strings_and_iocs.get("suspicious_commands", [])
+        exec_nodes = [
+            kn for kn in other_nodes
+            if any(k.lower() in kn.label.lower() for k in ("persist", "inject", "spawn", "execute", "registry", "command", "shell", "run"))
+        ]
+        main_df = next((df for df in decompiled_fns if df.is_entry_or_main), decompiled_fns[0] if decompiled_fns else None)
+
+        # Check for network C2 / IOCs
+        c2_nodes = [
+            kn for kn in other_nodes
+            if kn.node_type in (KnowledgeNodeType.C2.value, KnowledgeNodeType.IOC.value)
+            or any(k.lower() in kn.label.lower() for k in ("c2", "domain", "url", "beacon", "exfiltrat"))
+        ]
+        domains = strings_and_iocs.get("domains", [])
+        urls = strings_and_iocs.get("urls", [])
+        ips = strings_and_iocs.get("ips", [])
+        net_imports = [
+            imp for imp in imports
+            if any(k.lower() in imp.lower() for k in ("internetopen", "httpsendrequest", "httpopenrequest", "wsastartup", "socket", "connect", "urldownloadtofile", "winhttpconnect"))
+        ]
+
+        # Dynamically build observed behavioral steps
+        candidate_steps: List[Tuple[str, str, str, str]] = []  # (label, desc, action, snippet)
+
+        # 1. Step: Ingest & Entry (Always observed)
+        binary_type = (target_artifact.file_type or "Executable Binary") if target_artifact else "Binary"
+        candidate_steps.append((
+            f"Ingest & Identify: {analysis.sample_name[:28]}",
+            f"Identified {binary_type} ({target_artifact.sha256[:12] if target_artifact else 'unknown'}...) with initial entry point at {entry_point}.",
+            "INGEST",
+            f"Sample: {analysis.sample_name} | Entry: {entry_point} | Type: {binary_type}",
         ))
 
-    await db.flush()
+        # 2. Step: Deobfuscation / Unpacking (Only if observed)
+        if child_artifacts:
+            child = child_artifacts[0]
+            candidate_steps.append((
+                f"Payload Extraction: {child.edge_type}",
+                f"Extracted child artifact {child.sha256[:8]}... ({child.file_type or 'payload'}) via {child.edge_type} from container.",
+                "DEOBFUSCATE",
+                f"Extracted payload {child.sha256} ({child.size_bytes} bytes) via {child.edge_type}",
+            ))
+        elif crypto_nodes:
+            cn = crypto_nodes[0]
+            snip = cn.evidence.get("snippet", cn.label) if isinstance(cn.evidence, dict) else str(cn.evidence)
+            candidate_steps.append((
+                f"Deobfuscation Routine: {cn.label[:28]}",
+                f"Static analysis identified cryptographic / deobfuscation routine: {cn.label}.",
+                "DEOBFUSCATE",
+                str(snip)[:300],
+            ))
+        elif entropy_data.get("is_packed"):
+            candidate_steps.append((
+                "Section Decompression & Unpacking",
+                f"High-entropy sections detected (overall {entropy_data.get('overall_entropy', 7.5):.2f}) indicating packed code.",
+                "DEOBFUSCATE",
+                f"Entropy: {entropy_data.get('overall_entropy', 7.5):.2f}",
+            ))
+
+        # 3. Step: Dynamic API Resolution & Evasion (Only if observed)
+        if dyn_api_imports or api_nodes:
+            api_name = dyn_api_imports[0] if dyn_api_imports else api_nodes[0].label
+            candidate_steps.append((
+                f"Dynamic API Resolution: {api_name[:28]}",
+                f"Dynamically resolves Win32 APIs at runtime ({api_name}) to evade static import detection.",
+                "RESOLVE_API",
+                f"Dynamic API resolution pattern: {api_name}",
+            ))
+        elif anti_imports or anti_nodes:
+            anti_name = anti_imports[0] if anti_imports else anti_nodes[0].label
+            candidate_steps.append((
+                f"Anti-Analysis Evasion: {anti_name[:28]}",
+                f"Detects analysis environment or active debuggers ({anti_name}).",
+                "RESOLVE_API",
+                f"Anti-analysis indicator: {anti_name}",
+            ))
+
+        # 4. Step: Host Execution / Injection / Persistence (Only if observed, or fallback if only Step 1 exists)
+        if exec_imports:
+            imp_name = exec_imports[0]
+            candidate_steps.append((
+                f"Execution Routine: {imp_name[:28]}",
+                f"Invokes host process execution / manipulation API: {imp_name}.",
+                "EXECUTE",
+                f"Host interaction import: {imp_name}",
+            ))
+        elif suspicious_cmds:
+            cmd = suspicious_cmds[0]
+            candidate_steps.append((
+                f"Command Execution: {cmd[:26]}",
+                f"Executes host system command: {cmd[:60]}.",
+                "EXECUTE",
+                f"Suspicious command: {cmd}",
+            ))
+        elif exec_nodes:
+            en = exec_nodes[0]
+            snip = en.evidence.get("snippet", en.label) if isinstance(en.evidence, dict) else str(en.evidence)
+            candidate_steps.append((
+                f"Host Activity: {en.label[:28]}",
+                f"Performs host execution / persistence activity: {en.label}.",
+                "EXECUTE",
+                str(snip)[:300],
+            ))
+        elif main_df:
+            fn_title = main_df.ai_name or main_df.original_name or "main"
+            candidate_steps.append((
+                f"Core Routine: {fn_title[:28]}",
+                f"Executes core binary routine at address {main_df.address} ({fn_title}).",
+                "EXECUTE",
+                f"Routine {fn_title} at address {main_df.address}",
+            ))
+        elif len(candidate_steps) == 1:
+            candidate_steps.append((
+                "Core Binary Execution Routine",
+                f"Main control flow execution originating from entry point {entry_point}.",
+                "EXECUTE",
+                f"Entry point routine at {entry_point}",
+            ))
+
+        # 5. Step: Network C2 & Exfiltration (Only if observed)
+        if domains or urls or ips or net_imports or c2_nodes:
+            net_target = (
+                domains[0] if domains
+                else (urls[0] if urls
+                else (ips[0] if ips
+                else (net_imports[0] if net_imports
+                else (c2_nodes[0].label if c2_nodes else "C2 Infrastructure"))))
+            )
+            candidate_steps.append((
+                f"Network C2: {str(net_target)[:28]}",
+                f"Outbound network beaconing or C2 communication targeting {net_target}.",
+                "C2",
+                f"Network indicator / import: {net_target}",
+            ))
+
+        art_id = str(target_artifact.id) if target_artifact else str(analysis.id)
+        step_nodes: List[KnowledgeNodeModel] = []
+
+        # Insert sequential execution steps with numbered labels
+        for idx, (label_stem, desc, action, snippet) in enumerate(candidate_steps):
+            order = idx + 1
+            full_label = f"Step {order}: {label_stem}"
+            try:
+                async with db.begin_nested():
+                    node = KnowledgeNodeModel(
+                        analysis_id=analysis.id,
+                        node_type=KnowledgeNodeType.EXECUTION_STEP.value,
+                        label=full_label,
+                        properties={"step_order": order, "action": action, "description": desc},
+                        evidence={
+                            "artifact_id": art_id,
+                            "address_or_offset": f"step:{order}",
+                            "snippet": snippet or f"{full_label} - {desc}",
+                            "description": desc,
+                        },
+                    )
+                    db.add(node)
+                    await db.flush()
+                step_nodes.append(node)
+            except Exception as step_err:
+                logger.warning(f"Could not insert execution step {order} ({full_label}): {step_err}")
+
+        if len(step_nodes) >= 2:
+            # Connect sequential steps with typed directional edges
+            for i in range(len(step_nodes) - 1):
+                from_act = step_nodes[i].properties.get("action", "")
+                to_act = step_nodes[i + 1].properties.get("action", "")
+
+                if from_act == "INGEST" and to_act == "DEOBFUSCATE":
+                    edge_type = KnowledgeEdgeType.DECODES.value
+                elif from_act == "INGEST" and to_act == "RESOLVE_API":
+                    edge_type = KnowledgeEdgeType.RESOLVES_API.value
+                elif to_act == "C2":
+                    edge_type = KnowledgeEdgeType.CONNECTS_TO.value
+                elif to_act == "EXECUTE" and from_act == "EXECUTE":
+                    edge_type = KnowledgeEdgeType.SPAWNS.value
+                else:
+                    edge_type = KnowledgeEdgeType.CALLS.value
+
+                try:
+                    async with db.begin_nested():
+                        edge = KnowledgeEdgeModel(
+                            analysis_id=analysis.id,
+                            source_node_id=step_nodes[i].id,
+                            target_node_id=step_nodes[i + 1].id,
+                            edge_type=edge_type,
+                            properties={"flow_type": "sequential_execution", "order": i + 1},
+                        )
+                        db.add(edge)
+                        await db.flush()
+                except Exception as edge_err:
+                    logger.warning(f"Could not connect step {i + 1} to {i + 2}: {edge_err}")
+
+        # Anchor other knowledge nodes to the most relevant execution step
+        if step_nodes:
+            step_action_map = {step.properties.get("action"): idx for idx, step in enumerate(step_nodes)}
+            for kn in other_nodes:
+                nt = kn.node_type
+                lbl = kn.label.lower()
+
+                if nt == KnowledgeNodeType.IOC.value or "c2" in lbl or "url" in lbl or "domain" in lbl or "ip" in lbl:
+                    target_idx = step_action_map.get("C2", len(step_nodes) - 1)
+                elif nt == KnowledgeNodeType.CRYPTO_ROUTINE.value or "deobfus" in lbl or "xor" in lbl or "entropy" in lbl:
+                    target_idx = step_action_map.get("DEOBFUSCATE", step_action_map.get("RESOLVE_API", 0))
+                elif nt == KnowledgeNodeType.ANTI_ANALYSIS.value or "api" in lbl or "resolve" in lbl:
+                    target_idx = step_action_map.get("RESOLVE_API", step_action_map.get("EXECUTE", 0))
+                else:
+                    target_idx = step_action_map.get("EXECUTE", len(step_nodes) - 1)
+
+                try:
+                    async with db.begin_nested():
+                        db.add(KnowledgeEdgeModel(
+                            analysis_id=analysis.id,
+                            source_node_id=step_nodes[target_idx].id,
+                            target_node_id=kn.id,
+                            edge_type=KnowledgeEdgeType.ASSOCIATED_WITH.value,
+                            properties={"relation": "anchored_finding"},
+                        ))
+                        await db.flush()
+                except Exception as anchor_err:
+                    logger.warning(f"Could not anchor node {kn.id} ({kn.label}): {anchor_err}")
+
+        await db.flush()
+
+    except Exception as overall_err:
+        logger.error(f"Error in ensure_connected_execution_flow: {overall_err}", exc_info=True)
 
 
 async def ensure_decompiled_functions(
@@ -547,6 +824,9 @@ async def run_orchestrator(analysis_id: UUID, db: AsyncSession) -> None:
         )
         return
 
+    sample_name = str(analysis.sample_name or "")
+    sample_sha256 = str(analysis.sample_sha256 or "")
+
     profile = analysis.llm_profile
 
     # Initialize persistent event recorder
@@ -572,8 +852,8 @@ async def run_orchestrator(analysis_id: UUID, db: AsyncSession) -> None:
     try:
         triage_summary = format_triage_summary(target_artifact)
         graph_summary = {
-            "sample_name": analysis.sample_name,
-            "sample_sha256": analysis.sample_sha256,
+            "sample_name": sample_name,
+            "sample_sha256": sample_sha256,
             "artifacts_count": len(analysis.artifacts),
             "file_type": target_artifact.file_type if target_artifact else "unknown",
             "size_bytes": target_artifact.size_bytes if target_artifact else 0,
@@ -675,9 +955,15 @@ async def run_orchestrator(analysis_id: UUID, db: AsyncSession) -> None:
                     task_results.append({"agent": agent_name, "target": target, "result": worker_res})
 
                 elif agent_name == "TransformWorker":
+                    worker_art_id = target_artifact_id
+                    if target:
+                        for a in (analysis.artifacts or []):
+                            if str(a.id) == target or (a.metadata_json or {}).get("original_filename") == target:
+                                worker_art_id = a.id
+                                break
                     worker_res = await _execute_transform_worker(
                         analysis_id=analysis_id,
-                        artifact_id=target_artifact_id,
+                        artifact_id=worker_art_id,
                         instruction=instruction,
                         target=target,
                         profile=profile,
@@ -718,8 +1004,8 @@ async def run_orchestrator(analysis_id: UUID, db: AsyncSession) -> None:
         await db.refresh(analysis, ["knowledge_nodes", "ghidra_annotations"])
 
         findings_for_skeptic = {
-            "sample_name": analysis.sample_name,
-            "sample_sha256": analysis.sample_sha256,
+            "sample_name": sample_name,
+            "sample_sha256": sample_sha256,
             "deterministic_triage": triage_summary,
             "knowledge_nodes": [
                 {
@@ -842,14 +1128,39 @@ async def run_orchestrator(analysis_id: UUID, db: AsyncSession) -> None:
                 )
 
         # 6. Build Connected Execution Steps and Edges
-        await ensure_connected_execution_flow(
-            analysis=analysis,
-            target_artifact=target_artifact,
-            db=db,
-        )
+        try:
+            await ensure_connected_execution_flow(
+                analysis=analysis,
+                target_artifact=target_artifact,
+                db=db,
+            )
+        except Exception as flow_err:
+            logger.error(f"Failed to build connected execution flow: {flow_err}", exc_info=True)
 
-        # Refresh analysis knowledge nodes
-        await db.refresh(analysis, ["knowledge_nodes", "knowledge_edges"])
+        # Explicitly reload analysis with all graph relationships to ensure zero lazy-loading
+        stmt_reload = (
+            select(AnalysisModel)
+            .where(AnalysisModel.id == analysis_id)
+            .options(
+                selectinload(AnalysisModel.artifacts),
+                selectinload(AnalysisModel.knowledge_nodes),
+                selectinload(AnalysisModel.knowledge_edges),
+                selectinload(AnalysisModel.ghidra_annotations),
+                selectinload(AnalysisModel.decompiled_functions),
+            )
+        )
+        res_reload = await db.execute(stmt_reload)
+        reloaded_analysis = res_reload.scalars().first()
+        if reloaded_analysis:
+            analysis = reloaded_analysis
+
+        # Snapshot all needed scalar fields and plain Python collections
+        sample_name = str(analysis.sample_name or "")
+        sample_sha256 = str(analysis.sample_sha256 or "")
+        artifacts_list: List[ArtifactModel] = list(analysis.artifacts or [])
+        kn_list: List[KnowledgeNodeModel] = list(analysis.knowledge_nodes or [])
+        ke_list: List[KnowledgeEdgeModel] = list(analysis.knowledge_edges or [])
+        root_art_id: Optional[str] = str(artifacts_list[0].id) if artifacts_list else None
 
         # 7. Reporting Phase: Reporter
         analysis.status = AnalysisStatus.REPORTING.value
@@ -867,11 +1178,11 @@ async def run_orchestrator(analysis_id: UUID, db: AsyncSession) -> None:
                 "role": "user",
                 "content": (
                     f"Synthesize the verified findings, deterministic triage, and Skeptic evaluation into a structured report:\n"
-                    f"Sample: {analysis.sample_name} (SHA256: {analysis.sample_sha256})\n"
+                    f"Sample: {sample_name} (SHA256: {sample_sha256})\n"
                     f"Final Verdict: {verdict_enum.value} (Confidence: {confidence})\n"
                     f"Deterministic Triage:\n{json.dumps(triage_summary, indent=2)}\n"
                     f"Skeptic Critique:\n{json.dumps(skeptic_critique, indent=2)}\n"
-                    f"Knowledge Nodes:\n{json.dumps([{'type': kn.node_type, 'label': kn.label} for kn in analysis.knowledge_nodes], indent=2)}\n\n"
+                    f"Knowledge Nodes:\n{json.dumps([{'type': kn.node_type, 'label': kn.label} for kn in kn_list], indent=2)}\n\n"
                     f"Generate a valid Mermaid.js diagram illustrating control flow or payload unpacking, "
                     f"along with executive summary, MITRE ATT&CK techniques, and deduplicated IOCs."
                 ),
@@ -891,13 +1202,11 @@ async def run_orchestrator(analysis_id: UUID, db: AsyncSession) -> None:
 
         exec_summary = reporter_output.get(
             "executive_summary",
-            f"Static multi-agent analysis determined sample '{analysis.sample_name}' is {verdict_enum.value}."
+            f"Static multi-agent analysis determined sample '{sample_name}' is {verdict_enum.value}."
         )
         raw_tactics = reporter_output.get("tactics_techniques", [])
         dismissed_techniques = skeptic_critique.get("dismissed_techniques", []) if isinstance(skeptic_critique, dict) else []
         tactics: List[Dict[str, Any]] = []
-
-        root_art_id = str(analysis.artifacts[0].id) if analysis.artifacts else None
 
         for item in raw_tactics:
             if not isinstance(item, dict):
@@ -962,16 +1271,17 @@ async def run_orchestrator(analysis_id: UUID, db: AsyncSession) -> None:
             target_artifact=target_artifact,
             tactics=tactics,
             iocs=iocs,
+            sample_name=sample_name,
         )
 
         # Build graph snapshots for the report
         artifact_snapshot = {
-            "total_artifacts": len(analysis.artifacts),
-            "artifacts": [{"id": str(a.id), "sha256": a.sha256, "edge_type": a.edge_type} for a in analysis.artifacts],
+            "total_artifacts": len(artifacts_list),
+            "artifacts": [{"id": str(a.id), "sha256": a.sha256, "edge_type": a.edge_type} for a in artifacts_list],
         }
         knowledge_snapshot = {
-            "total_nodes": len(analysis.knowledge_nodes),
-            "nodes": [{"id": str(n.id), "type": n.node_type, "label": n.label} for n in analysis.knowledge_nodes],
+            "total_nodes": len(kn_list),
+            "nodes": [{"id": str(n.id), "type": n.node_type, "label": n.label} for n in kn_list],
             "mermaid_diagram": mermaid_code,
         }
 
@@ -992,9 +1302,10 @@ async def run_orchestrator(analysis_id: UUID, db: AsyncSession) -> None:
             triage_summary=triage_summary,
             tactics_techniques=tactics,
             indicators_of_compromise=iocs,
-            knowledge_nodes=analysis.knowledge_nodes,
+            knowledge_nodes=kn_list,
             profile=profile,
             recorder=recorder,
+            artifacts=artifacts_list,
         )
 
         report = ReportModel(
@@ -1033,15 +1344,35 @@ async def run_orchestrator(analysis_id: UUID, db: AsyncSession) -> None:
         logger.info(f"Multi-agent analysis {analysis_id} successfully completed. Verdict={verdict_enum.value}")
 
     except Exception as exc:
-        logger.error(f"Orchestration loop failed for analysis {analysis_id}: {exc}", exc_info=True)
-        analysis.status = AnalysisStatus.FAILED.value
-        await db.commit()
-        await recorder.emit(
-            "error",
-            "System",
-            f"Analysis failed: {exc}",
-            {"status": AnalysisStatus.FAILED.value, "error": str(exc)},
-        )
+        logger.exception(f"Orchestration loop failed for analysis {analysis_id}: {exc}")
+        try:
+            # 1. Rollback any pending or failed transaction state immediately
+            await db.rollback()
+
+            # 2. Update analysis status in a clean transaction
+            stmt_fail = select(AnalysisModel).where(AnalysisModel.id == analysis_id)
+            res_fail = await db.execute(stmt_fail)
+            fail_analysis = res_fail.scalars().first()
+            if fail_analysis:
+                fail_analysis.status = AnalysisStatus.FAILED.value
+                await db.commit()
+
+            # 3. Emit error event in persistent audit log
+            await recorder.emit(
+                "error",
+                "System",
+                f"Analysis failed: {exc}",
+                {"status": AnalysisStatus.FAILED.value, "error": str(exc)},
+            )
+        except Exception as recovery_err:
+            logger.exception(
+                f"Failed to record failure status in orchestrator for {analysis_id}: {recovery_err}"
+            )
+            try:
+                await db.rollback()
+            except Exception:
+                pass
+        raise
 
 
 async def _execute_ghidra_worker(
@@ -1316,7 +1647,7 @@ async def _execute_transform_worker(
                 script_code = args.get("script_code", "")
                 raw_offset = args.get("offset")
                 file_offset = resolve_slice_offset(raw_offset, target, triage_summary or {})
-                if file_offset == 0 and triage_summary:
+                if raw_offset is None and file_offset == 0 and triage_summary:
                     for s in triage_summary.get("sections", []):
                         if s.get("name") in (".data", ".rdata"):
                             try:
@@ -1325,14 +1656,16 @@ async def _execute_transform_worker(
                             except Exception:
                                 pass
 
-                length = args.get("length")
-                if length is not None:
+                raw_len = args.get("length")
+                if raw_len is not None and str(raw_len).strip() not in ("", "0", "-1"):
                     try:
-                        length = int(str(length), 0)
+                        length = int(str(raw_len), 0)
+                        if length <= 0:
+                            length = None
                     except ValueError:
-                        length = 64
+                        length = None
                 else:
-                    length = 64
+                    length = None
 
                 if not script_code:
                     tool_output_str = "Error: TransformWorker did not provide any script_code to execute."

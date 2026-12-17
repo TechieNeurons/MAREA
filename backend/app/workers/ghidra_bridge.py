@@ -28,18 +28,44 @@ class GhidraBridge:
         self.db = db
         self.base_url = base_url
 
-    async def _post(self, endpoint: str, json_data: dict) -> dict:
-        async with httpx.AsyncClient(base_url=self.base_url, timeout=120.0) as client:
-            try:
-                res = await client.post(endpoint, json=json_data)
-                res.raise_for_status()
-                return res.json()
-            except httpx.HTTPStatusError as e:
-                logger.error(f"Ghidra worker HTTP error on {endpoint}: {e.response.text}")
-                raise GhidraBridgeError(f"HTTP {e.response.status_code}: {e.response.text}")
-            except Exception as e:
-                logger.error(f"Ghidra worker connection error on {endpoint}: {e}")
-                raise GhidraBridgeError(str(e))
+    async def _post(self, endpoint: str, json_data: dict, max_retries: int = 3) -> dict:
+        import asyncio
+        last_error = None
+        for attempt in range(max_retries):
+            async with httpx.AsyncClient(base_url=self.base_url, timeout=120.0) as client:
+                try:
+                    res = await client.post(endpoint, json=json_data)
+                    if res.status_code == 404 and attempt < max_retries - 1:
+                        logger.warning(
+                            f"Ghidra worker returned 404 on {endpoint} (attempt {attempt + 1}/{max_retries}), retrying in 1s..."
+                        )
+                        await asyncio.sleep(1.0)
+                        continue
+                    res.raise_for_status()
+                    return res.json()
+                except httpx.HTTPStatusError as e:
+                    last_error = e
+                    if e.response.status_code == 404 and attempt < max_retries - 1:
+                        logger.warning(
+                            f"Ghidra worker 404 on {endpoint} (attempt {attempt + 1}/{max_retries}): {e.response.text}, retrying..."
+                        )
+                        await asyncio.sleep(1.0)
+                        continue
+                    logger.error(f"Ghidra worker HTTP error on {endpoint}: {e.response.text}")
+                    raise GhidraBridgeError(f"HTTP {e.response.status_code}: {e.response.text}")
+                except Exception as e:
+                    last_error = e
+                    if attempt < max_retries - 1:
+                        logger.warning(
+                            f"Ghidra worker connection error on {endpoint} (attempt {attempt + 1}/{max_retries}): {e}, retrying..."
+                        )
+                        await asyncio.sleep(1.0)
+                        continue
+                    logger.error(f"Ghidra worker connection error on {endpoint}: {e}")
+                    raise GhidraBridgeError(str(e))
+        if last_error:
+            raise GhidraBridgeError(str(last_error))
+        return {}
 
     async def list_functions(self, analysis_id: UUID, artifact_id: UUID, skip_thunks: bool = True) -> List[dict]:
         artifact = await self._get_artifact(artifact_id)

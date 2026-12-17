@@ -15,6 +15,7 @@ async def startup_event():
     pyghidra.start()
 
 app.include_router(ghidra_router, prefix="/tools")
+app.include_router(ghidra_router)
 
 @app.get("/health")
 async def health_check():

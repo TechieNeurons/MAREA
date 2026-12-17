@@ -31,10 +31,23 @@ def test_schema_sql_exists_and_contains_required_tables():
     assert "chk_artifact_edge_type" in content
     assert "'EXTRACTED_FROM_ARCHIVE'" in content
     assert "'DETECTION_ENGINEERING'" in content
+    assert "'FAILED'" in content
     assert "chk_knowledge_node_type" in content
+    assert "'ExecutionStep'" in content
+    assert "'C2'" in content
+    assert "'Command'" in content
     assert "chk_knowledge_edge_type" in content
+    assert "'CALLS'" in content
+    assert "'RESOLVES_API'" in content
+    assert "'DECODES'" in content
+    assert "'SPAWNS'" in content
+    assert "'CONNECTS_TO'" in content
+    assert "'ASSOCIATED_WITH'" in content
     assert "chk_ghidra_annotation_type" in content
     assert "chk_ghidra_annotation_status" in content
+    assert "chk_analysis_event_type" in content
+    assert "'agent_log'" in content
+    assert "'agent_step'" in content
 
     # Required foreign keys and cascades
     assert "REFERENCES analyses(id) ON DELETE CASCADE" in content

@@ -143,7 +143,11 @@ CREATE TABLE IF NOT EXISTS knowledge_edges (
             'QUERIES_ENV',
             'STORES_HANDLE',
             'IMPLEMENTS_TECHNIQUE',
-            'ASSOCIATED_WITH'
+            'ASSOCIATED_WITH',
+            'DROPS',
+            'INJECTS_INTO',
+            'PRECEDES',
+            'TRIGGERS'
         )
     ),
     CONSTRAINT uq_knowledge_edge UNIQUE (analysis_id, source_node_id, target_node_id, edge_type)
@@ -240,7 +244,7 @@ CREATE TABLE IF NOT EXISTS analysis_events (
     created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
 
     CONSTRAINT chk_analysis_event_type CHECK (
-        event_type IN ('status_change', 'agent_step', 'agent_output', 'tool_call', 'tool_result', 'error')
+        event_type IN ('status_change', 'agent_step', 'agent_output', 'agent_log', 'tool_call', 'tool_result', 'error')
     )
 );
 

@@ -96,10 +96,25 @@ class PEAnalyzer:
                 overlay_info,
             )
 
+            # 8. .NET CLR Detection
+            is_dotnet = False
+            try:
+                if hasattr(pe, "OPTIONAL_HEADER") and hasattr(pe.OPTIONAL_HEADER, "DATA_DIRECTORY"):
+                    com_desc_idx = pefile.DIRECTORY_ENTRY.get("IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR", 14)
+                    if len(pe.OPTIONAL_HEADER.DATA_DIRECTORY) > com_desc_idx:
+                        com_dir = pe.OPTIONAL_HEADER.DATA_DIRECTORY[com_desc_idx]
+                        if getattr(com_dir, "VirtualAddress", 0) != 0 and getattr(com_dir, "Size", 0) != 0:
+                            is_dotnet = True
+                if not is_dotnet and any("mscoree.dll" in (imp.get("dll") or "").lower() for imp in imports_info):
+                    is_dotnet = True
+            except Exception:
+                pass
+
             pe.close()
 
             return {
                 "is_valid_pe": True,
+                "is_dotnet": is_dotnet,
                 "headers": {
                     "file_header": file_header_info,
                     "optional_header": optional_header_info,

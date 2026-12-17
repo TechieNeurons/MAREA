@@ -181,6 +181,7 @@ async def run_detection_engineer(
     knowledge_nodes: List[Any],
     profile: LLMProfile,
     recorder: Optional[Any] = None,
+    artifacts: Optional[List[Any]] = None,
 ) -> Dict[str, Any]:
     """
     Orchestrates the DetectionEngineer agent:
@@ -189,37 +190,47 @@ async def run_detection_engineer(
     3. Runs automated yara-python validation and 1-step self-repair loop if needed.
     4. Enforces strict relevance rules for Suricata and WAF when network IOCs are absent.
     """
-    analysis_id_str = str(analysis.id)
+    analysis_id = getattr(analysis, "id", None)
+    analysis_id_str = str(analysis_id) if analysis_id else ""
+    sample_name = getattr(analysis, "sample_name", "") or "Sample"
+    sample_sha256 = getattr(analysis, "sample_sha256", "") or ""
 
     async def log_event(event_type: str, message: str, payload: Optional[Dict[str, Any]] = None):
         data = payload.copy() if payload else {}
         data.setdefault("agent", "DetectionEngineer")
         data.setdefault("message", message)
+        # Normalize agent_log to standard agent_step for UI / telemetry consistency
+        normalized_type = "agent_step" if event_type == "agent_log" else event_type
         if recorder:
-            await recorder.emit(event_type, "DetectionEngineer", message, data)
+            await recorder.emit(normalized_type, "DetectionEngineer", message, data)
         else:
-            await sse_manager.publish(analysis_id_str, event_type, data)
+            await sse_manager.publish(analysis_id_str, normalized_type, data)
 
     # 1. Guard check: Only execute for SUSPICIOUS or MALICIOUS verdicts
     if verdict not in (VerdictEnum.SUSPICIOUS.value, VerdictEnum.MALICIOUS.value):
         logger.info(
-            f"Skipping DetectionEngineer for analysis {analysis.id}: "
+            f"Skipping DetectionEngineer for analysis {analysis_id_str}: "
             f"verdict '{verdict}' is not SUSPICIOUS or MALICIOUS."
         )
         await log_event(
-            "agent_log",
+            "agent_step",
             f"Verdict is {verdict}; skipping detection rule generation.",
             {"agent": "DetectionEngineer"},
         )
         return get_skipped_detection_rules(verdict)
 
     await log_event(
-        "agent_log",
+        "agent_step",
         "Synthesizing verified static evidence into production detection engineering artifacts (YARA, Sigma, EDR, Suricata, WAF)...",
         {"agent": "DetectionEngineer"},
     )
 
-    artifacts = getattr(analysis, "artifacts", [])
+    if artifacts is None:
+        try:
+            artifacts = list(getattr(analysis, "artifacts", []))
+        except Exception:
+            artifacts = []
+
     has_net = has_concrete_network_indicators(
         iocs=indicators_of_compromise,
         triage_summary=triage_summary,
@@ -238,7 +249,7 @@ async def run_detection_engineer(
     ]
 
     context_prompt = (
-        f"Sample: {analysis.sample_name} (SHA256: {analysis.sample_sha256})\n"
+        f"Sample: {sample_name} (SHA256: {sample_sha256})\n"
         f"Verdict: {verdict} (Confidence: {confidence})\n"
         f"Concrete Network Indicators Uncovered: {'YES' if has_net else 'NO'}\n"
         f"Indicators of Compromise:\n{json.dumps(indicators_of_compromise, indent=2)}\n"
@@ -284,7 +295,7 @@ async def run_detection_engineer(
         if not validated and (val_error or len(matched_arts) == 0):
             logger.info(f"YARA validation failed ({val_error}). Attempting 1-step LLM self-repair...")
             await log_event(
-                "agent_log",
+                "agent_step",
                 f"YARA verification notice: {val_error}. Performing automated self-repair loop...",
             )
 
@@ -331,7 +342,7 @@ async def run_detection_engineer(
 
         status_label = "verified" if validated else "unverified"
         await log_event(
-            "agent_log",
+            "agent_step",
             f"YARA rule compilation complete ({status_label}, {len(matched_arts)} artifact matches).",
         )
     else:
@@ -375,7 +386,7 @@ async def run_detection_engineer(
             }
 
     await log_event(
-        "agent_log",
+        "agent_step",
         "Detection engineering completed. Rules ready for security operations.",
     )
 

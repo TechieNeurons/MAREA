@@ -44,15 +44,29 @@ class AnnotateExportRequest(AnalyzeRequest):
     annotations: List[AnnotationItem]
 
 
+def resolve_quarantine_file(sha256: str, max_wait_sec: float = 2.0) -> Path:
+    """Resolves quarantined binary path, waiting briefly if volume sync is pending."""
+    import time
+    file_path = QUARANTINE_DIR / f"{sha256}.bin"
+    if file_path.exists():
+        return file_path
+
+    deadline = time.time() + max_wait_sec
+    while time.time() < deadline:
+        time.sleep(0.2)
+        if file_path.exists():
+            return file_path
+
+    raise HTTPException(status.HTTP_404_NOT_FOUND, f"File {sha256}.bin not found")
+
+
 def get_ghidra_program(sha256: str):
     """
     Analyzes the binary headlessly using pyghidra and returns the current program.
     Note: For production, we should cache analyzed projects, but for this prototype 
     we perform one-shot analysis.
     """
-    file_path = QUARANTINE_DIR / f"{sha256}.bin"
-    if not file_path.exists():
-        raise HTTPException(status.HTTP_404_NOT_FOUND, f"File {sha256}.bin not found")
+    file_path = resolve_quarantine_file(sha256)
         
     try:
         from pyghidra.launcher import PyGhidraLauncher
@@ -73,9 +87,7 @@ def get_ghidra_program(sha256: str):
 
 @router.post("/list-functions")
 def list_functions(req: FunctionListRequest):
-    file_path = QUARANTINE_DIR / f"{req.sha256}.bin"
-    if not file_path.exists():
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "File not found")
+    file_path = resolve_quarantine_file(req.sha256)
 
     funcs = []
     try:

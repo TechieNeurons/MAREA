@@ -2,6 +2,7 @@
 Async PostgreSQL Database Connection and Session Management.
 """
 
+import os
 from pathlib import Path
 from typing import AsyncGenerator
 import logging
@@ -19,9 +20,12 @@ from app.db.orm import Base
 
 logger = logging.getLogger("marea.db")
 
+# Disable SQLAlchemy query spam by default unless SQL_ECHO=true
+sql_echo = os.getenv("SQL_ECHO", "false").lower() == "true"
+
 # Initialize async SQLAlchemy engine with connection pool
 engine_kwargs = {
-    "echo": settings.DEBUG and settings.APP_ENV == "development",
+    "echo": sql_echo,
 }
 if "sqlite" not in settings.DATABASE_URL:
     engine_kwargs.update({
@@ -43,7 +47,7 @@ except (ModuleNotFoundError, Exception) as exc:
         )
         engine: AsyncEngine = create_async_engine(
             "sqlite+aiosqlite:///marea_dev.db",
-            echo=settings.DEBUG,
+            echo=sql_echo,
         )
     else:
         raise
@@ -108,19 +112,22 @@ async def init_db() -> None:
                     logger.info("Database schema initialized successfully.")
                 else:
                     logger.info("Database schema already exists, verifying incremental migrations...")
-                    await conn.execute(text(
+                    raw_conn = await conn.get_raw_connection()
+                    driver_conn = raw_conn.driver_connection
+
+                    await driver_conn.execute(
                         "ALTER TABLE artifacts ADD COLUMN IF NOT EXISTS triage_metadata JSONB NOT NULL DEFAULT '{}'::jsonb;"
-                    ))
-                    await conn.execute(text(
+                    )
+                    await driver_conn.execute(
                         "CREATE INDEX IF NOT EXISTS idx_artifacts_triage_metadata_gin ON artifacts USING gin (triage_metadata);"
-                    ))
-                    await conn.execute(text(
+                    )
+                    await driver_conn.execute(
                         "ALTER TABLE reports ADD COLUMN IF NOT EXISTS detection_rules JSONB NOT NULL DEFAULT '{}'::jsonb;"
-                    ))
-                    await conn.execute(text(
+                    )
+                    await driver_conn.execute(
                         "CREATE INDEX IF NOT EXISTS idx_reports_detection_rules_gin ON reports USING gin (detection_rules);"
-                    ))
-                    await conn.execute(text(
+                    )
+                    await driver_conn.execute(
                         """
                         CREATE TABLE IF NOT EXISTS analysis_events (
                             id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -153,15 +160,21 @@ async def init_db() -> None:
                         CREATE INDEX IF NOT EXISTS idx_decompiled_functions_analysis ON decompiled_functions (analysis_id, importance_score DESC);
                         CREATE INDEX IF NOT EXISTS idx_decompiled_functions_artifact ON decompiled_functions (artifact_id);
                         """
-                    ))
-                    await conn.execute(text(
-                        """
-                        DO $$
-                        BEGIN
+                    )
+                    # Idempotent incremental constraint migrations
+                    constraint_migrations = [
+                        (
+                            "chk_analysis_status",
+                            """
                             ALTER TABLE analyses DROP CONSTRAINT IF EXISTS chk_analysis_status;
                             ALTER TABLE analyses ADD CONSTRAINT chk_analysis_status CHECK (
                                 status IN ('PENDING_TRIAGE', 'TRIAGING', 'READY_FOR_AGENTS', 'ANALYZING', 'VERIFYING', 'REPORTING', 'DETECTION_ENGINEERING', 'COMPLETED', 'FAILED')
                             );
+                            """
+                        ),
+                        (
+                            "chk_artifact_edge_type",
+                            """
                             ALTER TABLE artifacts DROP CONSTRAINT IF EXISTS chk_artifact_edge_type;
                             ALTER TABLE artifacts ADD CONSTRAINT chk_artifact_edge_type CHECK (
                                 edge_type IN (
@@ -175,6 +188,11 @@ async def init_db() -> None:
                                     'EXTRACTED_FROM_ARCHIVE'
                                 )
                             );
+                            """
+                        ),
+                        (
+                            "chk_knowledge_node_type",
+                            """
                             ALTER TABLE knowledge_nodes DROP CONSTRAINT IF EXISTS chk_knowledge_node_type;
                             ALTER TABLE knowledge_nodes ADD CONSTRAINT chk_knowledge_node_type CHECK (
                                 node_type IN (
@@ -189,6 +207,11 @@ async def init_db() -> None:
                                     'IOC'
                                 )
                             );
+                            """
+                        ),
+                        (
+                            "chk_knowledge_edge_type",
+                            """
                             ALTER TABLE knowledge_edges DROP CONSTRAINT IF EXISTS chk_knowledge_edge_type;
                             ALTER TABLE knowledge_edges ADD CONSTRAINT chk_knowledge_edge_type CHECK (
                                 edge_type IN (
@@ -204,15 +227,33 @@ async def init_db() -> None:
                                     'QUERIES_ENV',
                                     'STORES_HANDLE',
                                     'IMPLEMENTS_TECHNIQUE',
-                                    'ASSOCIATED_WITH'
+                                    'ASSOCIATED_WITH',
+                                    'DROPS',
+                                    'INJECTS_INTO',
+                                    'PRECEDES',
+                                    'TRIGGERS'
                                 )
                             );
-                        EXCEPTION
-                            WHEN OTHERS THEN
-                                NULL;
-                        END $$;
-                        """
-                    ))
+                            """
+                        ),
+                        (
+                            "chk_analysis_event_type",
+                            """
+                            ALTER TABLE analysis_events DROP CONSTRAINT IF EXISTS chk_analysis_event_type;
+                            ALTER TABLE analysis_events ADD CONSTRAINT chk_analysis_event_type CHECK (
+                                event_type IN ('status_change', 'agent_step', 'agent_output', 'agent_log', 'tool_call', 'tool_result', 'error')
+                            );
+                            """
+                        ),
+                    ]
+
+                    for c_name, c_sql in constraint_migrations:
+                        try:
+                            await driver_conn.execute(c_sql)
+                            logger.info(f"Verified/updated constraint '{c_name}' successfully.")
+                        except Exception as c_err:
+                            logger.error(f"Failed to apply constraint migration '{c_name}': {c_err}", exc_info=True)
+
                     logger.info("Database schema migrations verified.")
             else:
                 await conn.run_sync(Base.metadata.create_all)
