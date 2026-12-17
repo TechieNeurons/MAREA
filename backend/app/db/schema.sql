@@ -97,11 +97,14 @@ CREATE TABLE IF NOT EXISTS knowledge_nodes (
 
     CONSTRAINT chk_knowledge_node_type CHECK (
         node_type IN (
+            'ExecutionStep',
             'Function',
             'GlobalVariable',
             'Capability',
             'CryptoRoutine',
             'AntiAnalysis',
+            'C2',
+            'Command',
             'IOC'
         )
     )
@@ -131,6 +134,13 @@ CREATE TABLE IF NOT EXISTS knowledge_edges (
             'CALLS',
             'RESOLVES_API',
             'DECRYPTS',
+            'DECODES',
+            'SPAWNS',
+            'EXECUTES_CMD',
+            'CONNECTS_TO',
+            'PERSISTS_VIA',
+            'DELETES_SELF',
+            'QUERIES_ENV',
             'STORES_HANDLE',
             'IMPLEMENTS_TECHNIQUE',
             'ASSOCIATED_WITH'
@@ -214,3 +224,49 @@ CREATE INDEX IF NOT EXISTS idx_reports_verdict ON reports (verdict);
 CREATE INDEX IF NOT EXISTS idx_reports_tactics_gin ON reports USING gin (tactics_techniques);
 CREATE INDEX IF NOT EXISTS idx_reports_ioc_gin ON reports USING gin (indicators_of_compromise);
 CREATE INDEX IF NOT EXISTS idx_reports_detection_rules_gin ON reports USING gin (detection_rules);
+
+-- ------------------------------------------------------------------------------
+-- 7. Table: analysis_events
+-- Persistent agent execution trace / audit history
+-- ------------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS analysis_events (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    analysis_id UUID NOT NULL REFERENCES analyses(id) ON DELETE CASCADE,
+    seq INT NOT NULL,
+    event_type VARCHAR(64) NOT NULL,
+    agent VARCHAR(64) NOT NULL DEFAULT '',
+    message TEXT NOT NULL DEFAULT '',
+    payload JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+
+    CONSTRAINT chk_analysis_event_type CHECK (
+        event_type IN ('status_change', 'agent_step', 'agent_output', 'tool_call', 'tool_result', 'error')
+    )
+);
+
+CREATE INDEX IF NOT EXISTS idx_analysis_events_analysis_seq ON analysis_events (analysis_id, seq ASC);
+CREATE INDEX IF NOT EXISTS idx_analysis_events_event_type ON analysis_events (event_type);
+
+-- ------------------------------------------------------------------------------
+-- 8. Table: decompiled_functions
+-- Decompiled, AI-annotated, and commented functions for reverse-engineering breakdown
+-- ------------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS decompiled_functions (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    analysis_id UUID NOT NULL REFERENCES analyses(id) ON DELETE CASCADE,
+    artifact_id UUID NOT NULL REFERENCES artifacts(id) ON DELETE CASCADE,
+    address VARCHAR(64) NOT NULL,
+    original_name VARCHAR(255) NOT NULL,
+    ai_name VARCHAR(255),
+    language VARCHAR(32) NOT NULL DEFAULT 'c',
+    source_code TEXT NOT NULL,
+    ai_summary TEXT,
+    inline_notes JSONB NOT NULL DEFAULT '[]'::jsonb,
+    importance_score INT NOT NULL DEFAULT 0,
+    is_entry_or_main BOOLEAN NOT NULL DEFAULT FALSE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_decompiled_functions_analysis ON decompiled_functions (analysis_id, importance_score DESC);
+CREATE INDEX IF NOT EXISTS idx_decompiled_functions_artifact ON decompiled_functions (artifact_id);
+

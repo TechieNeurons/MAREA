@@ -11,6 +11,7 @@ from typing import Any, Dict, List, Optional
 
 from sqlalchemy import (
     BigInteger,
+    Boolean,
     DateTime,
     ForeignKey,
     Integer,
@@ -108,6 +109,17 @@ class AnalysisModel(Base):
         uselist=False,
         cascade="all, delete-orphan"
     )
+    events: Mapped[List[AnalysisEventModel]] = relationship(
+        "AnalysisEventModel",
+        back_populates="analysis",
+        cascade="all, delete-orphan",
+        order_by="AnalysisEventModel.seq"
+    )
+    decompiled_functions: Mapped[List[DecompiledFunctionModel]] = relationship(
+        "DecompiledFunctionModel",
+        back_populates="analysis",
+        cascade="all, delete-orphan"
+    )
 
 
 class ArtifactModel(Base):
@@ -195,6 +207,11 @@ class ArtifactModel(Base):
     )
     ghidra_annotations: Mapped[List[GhidraAnnotationModel]] = relationship(
         "GhidraAnnotationModel",
+        back_populates="artifact",
+        cascade="all, delete-orphan"
+    )
+    decompiled_functions: Mapped[List[DecompiledFunctionModel]] = relationship(
+        "DecompiledFunctionModel",
         back_populates="artifact",
         cascade="all, delete-orphan"
     )
@@ -456,6 +473,130 @@ class ReportModel(Base):
     )
 
 
+class AnalysisEventModel(Base):
+    __tablename__ = "analysis_events"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID_TYPE,
+        primary_key=True,
+        default=uuid.uuid4
+    )
+    analysis_id: Mapped[uuid.UUID] = mapped_column(
+        UUID_TYPE,
+        ForeignKey("analyses.id", ondelete="CASCADE"),
+        nullable=False
+    )
+    seq: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False
+    )
+    event_type: Mapped[str] = mapped_column(
+        String(64),
+        nullable=False
+    )
+    agent: Mapped[str] = mapped_column(
+        String(64),
+        nullable=False,
+        default=""
+    )
+    message: Mapped[str] = mapped_column(
+        Text,
+        nullable=False,
+        default=""
+    )
+    payload: Mapped[Dict[str, Any]] = mapped_column(
+        JSON_TYPE,
+        nullable=False,
+        default=dict
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(timezone.utc)
+    )
+
+    # Relationships
+    analysis: Mapped[AnalysisModel] = relationship(
+        "AnalysisModel",
+        back_populates="events"
+    )
+
+
+class DecompiledFunctionModel(Base):
+    __tablename__ = "decompiled_functions"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID_TYPE,
+        primary_key=True,
+        default=uuid.uuid4
+    )
+    analysis_id: Mapped[uuid.UUID] = mapped_column(
+        UUID_TYPE,
+        ForeignKey("analyses.id", ondelete="CASCADE"),
+        nullable=False
+    )
+    artifact_id: Mapped[uuid.UUID] = mapped_column(
+        UUID_TYPE,
+        ForeignKey("artifacts.id", ondelete="CASCADE"),
+        nullable=False
+    )
+    address: Mapped[str] = mapped_column(
+        String(64),
+        nullable=False
+    )
+    original_name: Mapped[str] = mapped_column(
+        String(255),
+        nullable=False
+    )
+    ai_name: Mapped[Optional[str]] = mapped_column(
+        String(255),
+        nullable=True
+    )
+    language: Mapped[str] = mapped_column(
+        String(32),
+        nullable=False,
+        default="c"
+    )
+    source_code: Mapped[str] = mapped_column(
+        Text,
+        nullable=False
+    )
+    ai_summary: Mapped[Optional[str]] = mapped_column(
+        Text,
+        nullable=True
+    )
+    inline_notes: Mapped[List[Dict[str, Any]]] = mapped_column(
+        JSON_TYPE,
+        nullable=False,
+        default=list
+    )
+    importance_score: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0
+    )
+    is_entry_or_main: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=False
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(timezone.utc)
+    )
+
+    # Relationships
+    analysis: Mapped[AnalysisModel] = relationship(
+        "AnalysisModel",
+        back_populates="decompiled_functions"
+    )
+    artifact: Mapped[ArtifactModel] = relationship(
+        "ArtifactModel",
+        back_populates="decompiled_functions"
+    )
+
+
 # Convenient domain aliases for backwards compatibility and clean imports
 Analysis = AnalysisModel
 Artifact = ArtifactModel
@@ -463,4 +604,7 @@ KnowledgeNode = KnowledgeNodeModel
 KnowledgeEdge = KnowledgeEdgeModel
 GhidraAnnotation = GhidraAnnotationModel
 Report = ReportModel
+AnalysisEvent = AnalysisEventModel
+DecompiledFunction = DecompiledFunctionModel
+
 

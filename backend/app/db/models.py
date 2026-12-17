@@ -9,7 +9,7 @@ from enum import Enum
 from typing import Any, Dict, List, Optional
 from uuid import UUID
 
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, computed_field
 
 
 # ==============================================================================
@@ -55,11 +55,14 @@ class ArtifactEdgeType(str, Enum):
 
 
 class KnowledgeNodeType(str, Enum):
+    EXECUTION_STEP = "ExecutionStep"
     FUNCTION = "Function"
     GLOBAL_VARIABLE = "GlobalVariable"
     CAPABILITY = "Capability"
     CRYPTO_ROUTINE = "CryptoRoutine"
     ANTI_ANALYSIS = "AntiAnalysis"
+    C2 = "C2"
+    COMMAND = "Command"
     IOC = "IOC"
 
 
@@ -67,9 +70,25 @@ class KnowledgeEdgeType(str, Enum):
     CALLS = "CALLS"
     RESOLVES_API = "RESOLVES_API"
     DECRYPTS = "DECRYPTS"
+    DECODES = "DECODES"
+    SPAWNS = "SPAWNS"
+    EXECUTES_CMD = "EXECUTES_CMD"
+    CONNECTS_TO = "CONNECTS_TO"
+    PERSISTS_VIA = "PERSISTS_VIA"
+    DELETES_SELF = "DELETES_SELF"
+    QUERIES_ENV = "QUERIES_ENV"
     STORES_HANDLE = "STORES_HANDLE"
     IMPLEMENTS_TECHNIQUE = "IMPLEMENTS_TECHNIQUE"
     ASSOCIATED_WITH = "ASSOCIATED_WITH"
+
+
+class AnalysisEventType(str, Enum):
+    STATUS_CHANGE = "status_change"
+    AGENT_STEP = "agent_step"
+    AGENT_OUTPUT = "agent_output"
+    TOOL_CALL = "tool_call"
+    TOOL_RESULT = "tool_result"
+    ERROR = "error"
 
 
 class GhidraAnnotationType(str, Enum):
@@ -278,6 +297,41 @@ class GhidraAnnotationRead(GhidraAnnotationBase):
 
 
 # ==============================================================================
+# Events & Decompiled Functions Schemas
+# ==============================================================================
+
+class AnalysisEventRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    analysis_id: UUID
+    seq: int
+    event_type: str
+    agent: str = ""
+    message: str = ""
+    payload: Dict[str, Any] = Field(default_factory=dict)
+    created_at: datetime
+
+
+class DecompiledFunctionRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    analysis_id: UUID
+    artifact_id: UUID
+    address: str
+    original_name: str
+    ai_name: Optional[str] = None
+    language: str = "c"
+    source_code: str
+    ai_summary: Optional[str] = None
+    inline_notes: List[Dict[str, Any]] = Field(default_factory=list)
+    importance_score: int = 0
+    is_entry_or_main: bool = False
+    created_at: datetime
+
+
+# ==============================================================================
 # Report Schemas
 # ==============================================================================
 
@@ -299,6 +353,7 @@ class ReportRead(BaseModel):
     gzf_export_path: Optional[str] = None
     created_at: datetime
 
+    @computed_field
     @property
     def mermaid_diagram(self) -> Optional[str]:
         if self.knowledge_graph_snapshot and isinstance(self.knowledge_graph_snapshot, dict):
@@ -320,6 +375,8 @@ class AnalysisCreateResponse(BaseModel):
     sample_sha256: str
     root_artifact_id: UUID
     created_at: datetime
+    verdict: VerdictEnum = VerdictEnum.PENDING
+    confidence_score: Optional[float] = None
 
 
 class DualGraphSummary(BaseModel):
@@ -346,6 +403,7 @@ class AnalysisDetailResponse(BaseModel):
     knowledge_nodes: List[KnowledgeNodeRead] = Field(default_factory=list)
     knowledge_edges: List[KnowledgeEdgeRead] = Field(default_factory=list)
     ghidra_annotations: List[GhidraAnnotationRead] = Field(default_factory=list)
+    decompiled_functions: List[DecompiledFunctionRead] = Field(default_factory=list)
     report: Optional[ReportRead] = None
 
 

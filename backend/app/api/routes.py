@@ -21,11 +21,13 @@ from app.db.database import check_db_connection, get_db
 from app.db.models import (
     AnalysisCreateResponse,
     AnalysisDetailResponse,
+    AnalysisEventRead,
     AnalysisStatus,
     AnalysisTriageResponse,
     AnnotationStatus,
     ArtifactTriageSummary,
     ArtifactTreeNode,
+    DecompiledFunctionRead,
     DualGraphSummary,
     EvidenceAnchor,
     GhidraAnnotationRead,
@@ -37,8 +39,10 @@ from app.db.models import (
     VerdictEnum,
 )
 from app.db.orm import (
+    AnalysisEventModel,
     AnalysisModel,
     ArtifactModel,
+    DecompiledFunctionModel,
     GhidraAnnotationModel,
     KnowledgeEdgeModel,
     KnowledgeNodeModel,
@@ -254,6 +258,7 @@ async def get_analysis(
             selectinload(AnalysisModel.knowledge_nodes),
             selectinload(AnalysisModel.knowledge_edges),
             selectinload(AnalysisModel.ghidra_annotations),
+            selectinload(AnalysisModel.decompiled_functions),
             selectinload(AnalysisModel.report),
         )
     )
@@ -323,6 +328,12 @@ async def get_analysis(
         for ann in analysis.ghidra_annotations
     ]
 
+    # Format decompiled functions
+    decompiled_functions_out = [
+        DecompiledFunctionRead.model_validate(fn)
+        for fn in sorted(analysis.decompiled_functions, key=lambda f: f.importance_score, reverse=True)
+    ]
+
     # Summary metrics
     summary = DualGraphSummary(
         total_artifacts=len(analysis.artifacts),
@@ -351,6 +362,7 @@ async def get_analysis(
         knowledge_nodes=knowledge_nodes_out,
         knowledge_edges=knowledge_edges_out,
         ghidra_annotations=annotations_out,
+        decompiled_functions=decompiled_functions_out,
         report=report_out,
     )
 
@@ -559,7 +571,10 @@ async def list_analyses(
     """
     stmt = (
         select(AnalysisModel)
-        .options(selectinload(AnalysisModel.artifacts))
+        .options(
+            selectinload(AnalysisModel.artifacts),
+            selectinload(AnalysisModel.report),
+        )
         .order_by(desc(AnalysisModel.created_at))
         .offset(offset)
         .limit(limit)
@@ -570,6 +585,13 @@ async def list_analyses(
     items = []
     for a in analyses:
         root_art_id = a.artifacts[0].id if a.artifacts else a.id
+        verdict_val = a.verdict
+        conf_score = float(a.confidence_score) if a.confidence_score is not None else None
+        if (verdict_val == "PENDING" or not verdict_val) and a.report and a.report.verdict:
+            verdict_val = a.report.verdict
+            if conf_score is None and a.report.confidence_score is not None:
+                conf_score = float(a.report.confidence_score)
+
         items.append(
             AnalysisCreateResponse(
                 analysis_id=a.id,
@@ -579,6 +601,8 @@ async def list_analyses(
                 sample_sha256=a.sample_sha256,
                 root_artifact_id=root_art_id,
                 created_at=a.created_at,
+                verdict=VerdictEnum(verdict_val) if verdict_val else VerdictEnum.PENDING,
+                confidence_score=conf_score,
             )
         )
     return items
@@ -609,15 +633,47 @@ async def download_ghidra_gzf(
     artifact = result.scalars().first()
     
     if not artifact:
+        # If artifact_id doesn't match directly, check if it's the analysis_id itself or root
+        stmt_any = select(ArtifactModel).where(ArtifactModel.analysis_id == analysis_id)
+        res_any = await db.execute(stmt_any)
+        all_artifacts = res_any.scalars().all()
+        artifact = all_artifacts[0] if all_artifacts else None
+
+    if not artifact:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Artifact not found in this analysis"
         )
         
     exports_dir = quarantine_service.storage_dir / "exports"
-    gzf_path = exports_dir / f"{analysis_id}_{artifact.artifact_index}.gzf"
-    
-    if not gzf_path.exists():
+    candidate_paths: List[Path] = []
+
+    # 1. Check explicit gzf_export_path recorded in artifact metadata
+    if artifact.metadata and isinstance(artifact.metadata, dict) and artifact.metadata.get("gzf_export_path"):
+        candidate_paths.append(Path(artifact.metadata["gzf_export_path"]))
+
+    # 2. Check report gzf_export_path
+    stmt_rep = select(ReportModel).where(ReportModel.analysis_id == analysis_id)
+    rep_res = await db.execute(stmt_rep)
+    report = rep_res.scalars().first()
+    if report and report.gzf_export_path:
+        candidate_paths.append(Path(report.gzf_export_path))
+
+    # 3. Check standard export naming by artifact_index
+    candidate_paths.append(exports_dir / f"{analysis_id}_{artifact.artifact_index}.gzf")
+
+    # 4. Check any gzf files for this analysis in exports_dir
+    if exports_dir.exists():
+        for p in exports_dir.glob(f"{analysis_id}_*.gzf"):
+            candidate_paths.append(p)
+
+    gzf_path: Optional[Path] = None
+    for p in candidate_paths:
+        if p and p.exists() and p.is_file():
+            gzf_path = p
+            break
+
+    if not gzf_path:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Ghidra .gzf export not found for this artifact. Ensure 'annotate-and-export' was called."
@@ -628,6 +684,57 @@ async def download_ghidra_gzf(
         media_type="application/octet-stream",
         filename=f"{artifact.sha256[:8]}_{artifact.artifact_index}.gzf"
     )
+
+
+# ==============================================================================
+# 5b. Events & Decompiled Functions Endpoints
+# ==============================================================================
+
+@router.get(
+    "/api/v1/analyses/{analysis_id}/events",
+    response_model=List[AnalysisEventRead],
+    tags=["Analyses"],
+    summary="List chronological agent events and audit history",
+)
+async def list_analysis_events(
+    analysis_id: UUID,
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Returns the persistent sequential audit trail of all agent steps, tool calls,
+    outputs, and status changes for an analysis session.
+    """
+    stmt = (
+        select(AnalysisEventModel)
+        .where(AnalysisEventModel.analysis_id == analysis_id)
+        .order_by(AnalysisEventModel.seq.asc())
+    )
+    result = await db.execute(stmt)
+    events = result.scalars().all()
+    return [AnalysisEventRead.model_validate(e) for e in events]
+
+
+@router.get(
+    "/api/v1/analyses/{analysis_id}/functions",
+    response_model=List[DecompiledFunctionRead],
+    tags=["Analyses"],
+    summary="List decompiled and AI-annotated functions",
+)
+async def list_decompiled_functions(
+    analysis_id: UUID,
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Returns decompiled C/IL functions ranked by reverse-engineering importance.
+    """
+    stmt = (
+        select(DecompiledFunctionModel)
+        .where(DecompiledFunctionModel.analysis_id == analysis_id)
+        .order_by(desc(DecompiledFunctionModel.importance_score), DecompiledFunctionModel.address.asc())
+    )
+    result = await db.execute(stmt)
+    functions = result.scalars().all()
+    return [DecompiledFunctionRead.model_validate(f) for f in functions]
 
 # ==============================================================================
 # 6. Multi-Agent Orchestration & SSE Streaming

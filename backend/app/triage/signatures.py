@@ -35,6 +35,111 @@ DOMAIN_REGEX = re.compile(
     re.IGNORECASE
 )
 
+DISALLOWED_DOMAIN_PREFIXES = (
+    "system.",
+    "microsoft.",
+    "windows.",
+    "internal.",
+    "mono.",
+    "android.",
+    "java.",
+    "newtonsoft.",
+    "google.",
+    "myapplication.",
+    "interop.",
+    "runtime.",
+    "security.",
+    "diagnostics.",
+    "mscorlib.",
+    "accessibility.",
+    "custommarshalers.",
+    "standard.",
+)
+
+DISALLOWED_FILE_EXTENSIONS = (
+    ".dll",
+    ".exe",
+    ".pdb",
+    ".config",
+    ".json",
+    ".xml",
+    ".manifest",
+    ".resources",
+    ".txt",
+    ".bin",
+    ".dat",
+    ".log",
+    ".tmp",
+)
+
+DISALLOWED_NAMESPACES = {
+    "system.io",
+    "system.net",
+    "system.core",
+    "system.data",
+    "system.drawing",
+    "system.text",
+    "system.security",
+    "system.reflection",
+    "system.diagnostics",
+    "system.threading",
+    "system.collections",
+    "system.runtime",
+    "system.componentmodel",
+    "system.configuration",
+    "system.windows",
+    "microsoft.win32",
+    "microsoft.csharp",
+    "microsoft.visualbasic",
+    "myapplication.app",
+}
+
+
+def is_valid_ioc_domain(domain: str) -> bool:
+    """
+    Validates whether a candidate domain string is a genuine external domain IOC
+    or a benign .NET namespace / macOS bundle / code identifier.
+    """
+    d = domain.strip().lower()
+    if not d or len(d) < 4 or len(d) > 253:
+        return False
+    if d in DISALLOWED_NAMESPACES:
+        return False
+    if any(d.startswith(pfx) for pfx in DISALLOWED_DOMAIN_PREFIXES):
+        return False
+    if any(d.endswith(ext) for ext in DISALLOWED_FILE_EXTENSIONS):
+        return False
+
+    parts = d.split(".")
+    if len(parts) < 2:
+        return False
+
+    tld = parts[-1]
+    if tld in ("app", "dev", "io", "net"):
+        # For .app, .dev, .io, .net: if 2 parts and first part looks like a code class or common identifier, drop it
+        if len(parts) == 2 and parts[0] in (
+            "system", "io", "net", "app", "myapplication", "application", "test",
+            "demo", "sample", "core", "drawing", "text", "security", "runtime"
+        ):
+            return False
+        # If original token has PascalCase/TitleCase in both parts (e.g. MyApplication.app, System.IO), drop
+        orig_parts = domain.strip().split(".")
+        if len(orig_parts) == 2 and any(p[0].isupper() for p in orig_parts if p):
+            return False
+
+    # Disallow whitespace or punctuation characters
+    if any(c in d for c in " /\\:\t\r\n'\"`{}()<>[]"):
+        return False
+
+    # Each label must be alphanumeric or hyphen
+    for part in parts:
+        if not part or part.startswith("-") or part.endswith("-"):
+            return False
+        if not all(c.isalnum() or c == "-" for c in part):
+            return False
+
+    return True
+
 # Regex for Registry keys
 REGISTRY_REGEX = re.compile(
     r"\b(?:HKEY_LOCAL_MACHINE|HKEY_CURRENT_USER|HKLM|HKCU)\\[a-zA-Z0-9_\\\-]+",
@@ -197,7 +302,8 @@ class SignatureEngine:
                 ips.add(ip)
 
         for d in DOMAIN_REGEX.findall(joined_text):
-            domains.add(d)
+            if is_valid_ioc_domain(d):
+                domains.add(d)
 
         for reg in REGISTRY_REGEX.findall(joined_text):
             registry_keys.add(reg)

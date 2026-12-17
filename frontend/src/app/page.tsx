@@ -2,7 +2,7 @@
 
 import { useState, useEffect, DragEvent } from "react";
 import { useRouter } from "next/navigation";
-import { UploadCloud, File, PlayCircle, Loader2, Trash2 } from "lucide-react";
+import { UploadCloud, File, PlayCircle, Loader2, Trash2, Shield, ArrowRight } from "lucide-react";
 
 type AnalysisHistory = {
   analysis_id: string;
@@ -10,6 +10,7 @@ type AnalysisHistory = {
   sample_sha256: string;
   status: string;
   verdict: string;
+  confidence_score?: number | null;
   created_at: string;
 };
 
@@ -98,7 +99,7 @@ export default function Dashboard() {
         // Poll until READY_FOR_AGENTS
         let status = "PENDING_TRIAGE";
         while (status === "PENDING_TRIAGE" || status === "TRIAGING") {
-          await new Promise(r => setTimeout(r, 1000));
+          await new Promise((r) => setTimeout(r, 1000));
           const statusRes = await fetch(`${apiUrl}/api/v1/analyses/${analysisId}`);
           if (statusRes.ok) {
             const statusData = await statusRes.json();
@@ -124,166 +125,267 @@ export default function Dashboard() {
     }
   };
 
-  const getVerdictColor = (verdict: string) => {
-    switch (verdict) {
-      case "BENIGN": return "bg-green-500 text-white";
-      case "MALICIOUS": return "bg-red-500 text-white";
-      case "SUSPICIOUS": return "bg-yellow-500 text-gray-900";
-      case "OBFUSCATED_INDETERMINATE": return "bg-gray-500 text-white";
-      default: return "bg-gray-200 text-gray-700";
+  const getVerdictBadge = (verdict?: string, confidenceScore?: number | null) => {
+    const v = (verdict || "PENDING").toUpperCase();
+    const confStr = confidenceScore !== null && confidenceScore !== undefined ? ` (${(confidenceScore * 100).toFixed(0)}%)` : "";
+
+    switch (v) {
+      case "MALICIOUS":
+        return (
+          <span className="px-2.5 py-0.5 inline-flex text-xs font-semibold rounded-md bg-rose-950/70 text-rose-300 border border-rose-800">
+            MALICIOUS{confStr}
+          </span>
+        );
+      case "SUSPICIOUS":
+        return (
+          <span className="px-2.5 py-0.5 inline-flex text-xs font-semibold rounded-md bg-amber-950/70 text-amber-300 border border-amber-800">
+            SUSPICIOUS{confStr}
+          </span>
+        );
+      case "BENIGN":
+        return (
+          <span className="px-2.5 py-0.5 inline-flex text-xs font-semibold rounded-md bg-emerald-950/70 text-emerald-300 border border-emerald-800">
+            BENIGN{confStr}
+          </span>
+        );
+      case "OBFUSCATED_INDETERMINATE":
+        return (
+          <span className="px-2.5 py-0.5 inline-flex text-xs font-semibold rounded-md bg-purple-950/70 text-purple-300 border border-purple-800">
+            OBFUSCATED{confStr}
+          </span>
+        );
+      default:
+        return (
+          <span className="px-2.5 py-0.5 inline-flex text-xs font-semibold rounded-md bg-slate-800 text-slate-400 border border-slate-700">
+            PENDING
+          </span>
+        );
     }
   };
 
+  const getStatusBadge = (status: string) => {
+    const isDone = status === "COMPLETED";
+    const isFailed = status === "FAILED";
+    const colorClass = isDone
+      ? "bg-emerald-950/60 text-emerald-300 border-emerald-800"
+      : isFailed
+      ? "bg-rose-950/60 text-rose-300 border-rose-800"
+      : "bg-blue-950/60 text-blue-300 border-blue-800";
+
+    return (
+      <span className={`px-2 py-0.5 inline-flex text-xs font-medium rounded border ${colorClass}`}>
+        {status}
+      </span>
+    );
+  };
+
   return (
-    <div className="min-h-screen bg-gray-50 p-8">
+    <div className="min-h-screen bg-[#070b14] text-slate-100 p-6 md:p-8">
       <div className="max-w-6xl mx-auto space-y-8">
-        <header className="flex justify-between items-end border-b pb-4 border-gray-200">
-          <div>
-            <h1 className="text-3xl font-bold text-gray-900">MAREA Dashboard</h1>
-            <p className="text-gray-600 mt-1">Autonomous Multi-Agent Static Malware Analysis</p>
+        {/* Header */}
+        <header className="flex justify-between items-center border-b pb-5 border-slate-800">
+          <div className="flex items-center space-x-3">
+            <div className="p-2.5 bg-blue-600/10 border border-blue-500/20 rounded-lg">
+              <Shield className="w-7 h-7 text-blue-400" />
+            </div>
+            <div>
+              <h1 className="text-2xl font-bold tracking-tight text-white flex items-center gap-2">
+                MAREA
+                <span className="text-xs font-medium px-2 py-0.5 rounded bg-blue-900/60 border border-blue-700 text-blue-300">
+                  Dual-Graph v2
+                </span>
+              </h1>
+              <p className="text-sm text-slate-400 mt-0.5">
+                Autonomous Multi-Agent Static Reverse Engineering & Detection Platform
+              </p>
+            </div>
           </div>
         </header>
 
-        <section className="bg-white p-6 rounded-lg shadow-sm border border-gray-200">
-          <h2 className="text-lg font-semibold text-gray-800 mb-4">Analyze New Sample</h2>
-          
+        {/* Upload Card */}
+        <section className="bg-slate-900/90 p-6 rounded-xl shadow-lg border border-slate-800">
+          <h2 className="text-base font-semibold text-slate-200 mb-4 flex items-center">
+            <UploadCloud className="w-5 h-5 mr-2 text-blue-400" /> Ingest & Analyze Sample
+          </h2>
+
           <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
             <div className="md:col-span-2">
-              <div 
+              <div
                 onDragOver={handleDragOver}
                 onDragLeave={handleDragLeave}
                 onDrop={handleDrop}
-                className={`border-2 border-dashed rounded-lg p-10 flex flex-col items-center justify-center transition-colors cursor-pointer
-                  ${isDragging ? "border-blue-500 bg-blue-50" : "border-gray-300 hover:border-gray-400 bg-gray-50"}`}
+                className={`border-2 border-dashed rounded-xl p-8 flex flex-col items-center justify-center transition-all cursor-pointer min-h-[220px]
+                  ${
+                    isDragging
+                      ? "border-blue-500 bg-blue-950/30"
+                      : "border-slate-700 hover:border-slate-600 bg-slate-950/60"
+                  }`}
                 onClick={() => document.getElementById("fileInput")?.click()}
               >
-                <input 
-                  type="file" 
-                  id="fileInput" 
-                  className="hidden" 
+                <input
+                  type="file"
+                  id="fileInput"
+                  className="hidden"
                   onChange={(e) => e.target.files && setFile(e.target.files[0])}
                 />
-                
+
                 {file ? (
-                  <div className="flex flex-col items-center space-y-2">
-                    <File className="w-12 h-12 text-blue-600" />
-                    <span className="font-medium text-gray-900">{file.name}</span>
-                    <span className="text-sm text-gray-500">{(file.size / 1024).toFixed(2)} KB</span>
+                  <div className="flex flex-col items-center space-y-2 text-center">
+                    <div className="p-3 bg-blue-600/20 rounded-xl">
+                      <File className="w-10 h-10 text-blue-400" />
+                    </div>
+                    <span className="font-semibold text-slate-100 max-w-sm truncate" title={file.name}>
+                      {file.name}
+                    </span>
+                    <span className="text-xs text-slate-400">{(file.size / 1024).toFixed(1)} KB</span>
+                    <span className="text-xs text-blue-400 underline pt-1">Click or drop to replace</span>
                   </div>
                 ) : (
-                  <div className="flex flex-col items-center space-y-2 text-gray-500">
-                    <UploadCloud className="w-12 h-12 mb-2" />
-                    <span className="font-medium">Drag and drop a sample here</span>
-                    <span className="text-sm">or click to browse</span>
+                  <div className="flex flex-col items-center space-y-2 text-slate-400 text-center">
+                    <UploadCloud className="w-10 h-10 mb-1 text-slate-500" />
+                    <span className="font-medium text-slate-200">Drag & drop PE, ELF, or password-protected .zip</span>
+                    <span className="text-xs text-slate-500">Purely static execution. Safe, isolated extraction.</span>
                   </div>
                 )}
               </div>
             </div>
 
-            <div className="flex flex-col justify-between space-y-4">
+            <div className="flex flex-col justify-between space-y-4 bg-slate-950/50 p-4 rounded-xl border border-slate-800/80">
               <div>
-                <label className="block text-sm font-medium text-gray-700 mb-2">LLM Profile</label>
-                <select 
-                  value={llmProfile} 
+                <label className="block text-xs font-semibold text-slate-300 uppercase tracking-wider mb-1.5">
+                  Reasoning Engine
+                </label>
+                <select
+                  value={llmProfile}
                   onChange={(e) => setLlmProfile(e.target.value)}
-                  className="block w-full rounded-md border-gray-300 shadow-sm focus:border-blue-500 focus:ring-blue-500 sm:text-sm p-2 border"
+                  className="block w-full rounded-lg bg-slate-900 border border-slate-700 shadow-sm focus:border-blue-500 focus:ring-1 focus:ring-blue-500 text-sm p-2 text-slate-200"
                 >
                   <option value="gemini">Gemini (Recommended)</option>
                   <option value="claude">Claude</option>
                   <option value="local">Local (Ollama)</option>
                 </select>
-                <p className="text-xs text-gray-500 mt-2">
-                  Select the reasoning engine profile to drive the multi-agent analysis loop.
+                <p className="text-[11px] text-slate-500 mt-1">
+                  Drives Planner, GhidraWorker, Skeptic, and DetectionEngineer.
                 </p>
               </div>
 
               <div>
-                <label className="block text-sm font-medium text-gray-700 mb-2">
-                  Archive Password (for .zip samples)
+                <label className="block text-xs font-semibold text-slate-300 uppercase tracking-wider mb-1.5">
+                  Archive Password (for ZIPs)
                 </label>
                 <input
                   type="text"
                   value={archivePassword}
                   onChange={(e) => setArchivePassword(e.target.value)}
-                  placeholder="e.g. infected"
-                  className="block w-full rounded-md border-gray-300 shadow-sm focus:border-blue-500 focus:ring-blue-500 sm:text-sm p-2 border font-mono"
+                  placeholder="e.g. infected / malware"
+                  className="block w-full rounded-lg bg-slate-900 border border-slate-700 shadow-sm focus:border-blue-500 focus:ring-1 focus:ring-blue-500 text-sm p-2 text-slate-200 font-mono placeholder:text-slate-600"
                 />
-                <p className="text-xs text-gray-500 mt-1">
-                  Optional password for password-protected ZIP archives.
+                <p className="text-[11px] text-slate-500 mt-1">
+                  Protected AES-256 / ZipCrypto payload unpacking.
                 </p>
               </div>
 
               <button
                 disabled={!file || isSubmitting}
                 onClick={handleUpload}
-                className="w-full flex justify-center items-center py-3 px-4 border border-transparent rounded-md shadow-sm text-sm font-medium text-white bg-blue-600 hover:bg-blue-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-blue-500 disabled:opacity-50 disabled:cursor-not-allowed"
+                className="w-full flex justify-center items-center py-2.5 px-4 border border-transparent rounded-lg shadow-md text-sm font-semibold text-white bg-blue-600 hover:bg-blue-500 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-blue-500 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
               >
                 {isSubmitting ? (
-                  <><Loader2 className="animate-spin -ml-1 mr-2 h-5 w-5" /> Ingesting...</>
+                  <>
+                    <Loader2 className="animate-spin -ml-1 mr-2 h-4 w-4" /> Ingesting & Triaging...
+                  </>
                 ) : (
-                  <><PlayCircle className="-ml-1 mr-2 h-5 w-5" /> Start Analysis</>
+                  <>
+                    <PlayCircle className="-ml-1 mr-2 h-4 w-4" /> Start Reverse Engineering
+                  </>
                 )}
               </button>
             </div>
           </div>
         </section>
 
-        <section className="bg-white rounded-lg shadow-sm border border-gray-200 overflow-hidden">
-          <div className="px-6 py-4 border-b border-gray-200 bg-gray-50">
-            <h2 className="text-lg font-semibold text-gray-800">Recent Analyses</h2>
+        {/* Recent Analyses Table */}
+        <section className="bg-slate-900/90 rounded-xl shadow-lg border border-slate-800 overflow-hidden">
+          <div className="px-6 py-4 border-b border-slate-800 bg-slate-950/60 flex justify-between items-center">
+            <h2 className="text-base font-semibold text-slate-200">Recent Analyses</h2>
+            <span className="text-xs text-slate-400 font-mono">{history.length} session{history.length === 1 ? "" : "s"}</span>
           </div>
+
           <div className="overflow-x-auto">
-            <table className="min-w-full divide-y divide-gray-200">
-              <thead className="bg-white">
+            <table className="w-full divide-y divide-slate-800 table-fixed">
+              <thead className="bg-slate-950">
                 <tr>
-                  <th scope="col" className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Sample</th>
-                  <th scope="col" className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Status</th>
-                  <th scope="col" className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Verdict</th>
-                  <th scope="col" className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Date</th>
-                  <th scope="col" className="px-6 py-3 text-right text-xs font-medium text-gray-500 uppercase tracking-wider">Action</th>
+                  <th scope="col" className="w-[40%] px-6 py-3 text-left text-xs font-semibold text-slate-400 uppercase tracking-wider">
+                    Sample / SHA-256
+                  </th>
+                  <th scope="col" className="w-[15%] px-4 py-3 text-left text-xs font-semibold text-slate-400 uppercase tracking-wider">
+                    Status
+                  </th>
+                  <th scope="col" className="w-[20%] px-4 py-3 text-left text-xs font-semibold text-slate-400 uppercase tracking-wider">
+                    Verdict
+                  </th>
+                  <th scope="col" className="w-[15%] px-4 py-3 text-left text-xs font-semibold text-slate-400 uppercase tracking-wider">
+                    Date
+                  </th>
+                  <th scope="col" className="w-[10%] px-6 py-3 text-right text-xs font-semibold text-slate-400 uppercase tracking-wider">
+                    Actions
+                  </th>
                 </tr>
               </thead>
-              <tbody className="bg-white divide-y divide-gray-200">
+              <tbody className="divide-y divide-slate-800/80 bg-slate-900/60">
                 {history.map((item) => (
-                  <tr key={item.analysis_id} className="hover:bg-gray-50">
-                    <td className="px-6 py-4 whitespace-nowrap">
-                      <div className="font-medium text-gray-900">{item.sample_name}</div>
-                      <div className="text-xs text-gray-500 font-mono">{item.sample_sha256.substring(0, 16)}...</div>
+                  <tr
+                    key={item.analysis_id}
+                    onClick={() => router.push(`/analyses/${item.analysis_id}`)}
+                    className="hover:bg-slate-800/60 transition-colors cursor-pointer group"
+                  >
+                    <td className="px-6 py-3.5">
+                      <div
+                        className="font-medium text-slate-100 truncate max-w-[280px] sm:max-w-[340px] lg:max-w-[420px] group-hover:text-blue-400 transition-colors"
+                        title={item.sample_name}
+                      >
+                        {item.sample_name}
+                      </div>
+                      <div className="text-xs text-slate-400 font-mono truncate max-w-[280px] sm:max-w-[340px] lg:max-w-[420px]">
+                        {item.sample_sha256}
+                      </div>
                     </td>
-                    <td className="px-6 py-4 whitespace-nowrap">
-                      <span className="px-2 inline-flex text-xs leading-5 font-semibold rounded-full bg-blue-100 text-blue-800">
-                        {item.status}
-                      </span>
+                    <td className="px-4 py-3.5 whitespace-nowrap">
+                      {getStatusBadge(item.status)}
                     </td>
-                    <td className="px-6 py-4 whitespace-nowrap">
-                      <span className={`px-2 inline-flex text-xs leading-5 font-semibold rounded-full ${getVerdictColor(item.verdict)}`}>
-                        {item.verdict}
-                      </span>
+                    <td className="px-4 py-3.5 whitespace-nowrap">
+                      {getVerdictBadge(item.verdict, item.confidence_score)}
                     </td>
-                    <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-500">
+                    <td className="px-4 py-3.5 whitespace-nowrap text-xs text-slate-400">
                       {new Date(item.created_at).toLocaleString()}
                     </td>
-                    <td className="px-6 py-4 whitespace-nowrap text-right text-sm font-medium space-x-3">
-                      <button 
-                        onClick={() => router.push(`/analyses/${item.analysis_id}`)}
-                        className="text-blue-600 hover:text-blue-900 inline-flex items-center"
-                      >
-                        View &rarr;
-                      </button>
-                      <button
-                        onClick={(e) => handleDelete(item.analysis_id, item.sample_name, e)}
-                        className="text-red-500 hover:text-red-700 inline-flex items-center p-1 rounded hover:bg-red-50 transition-colors"
-                        title="Delete analysis"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
+                    <td className="px-6 py-3.5 whitespace-nowrap text-right text-sm font-medium">
+                      <div className="flex items-center justify-end space-x-2">
+                        <button
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            router.push(`/analyses/${item.analysis_id}`);
+                          }}
+                          className="text-blue-400 hover:text-blue-300 text-xs font-semibold inline-flex items-center p-1 rounded hover:bg-slate-800 transition-colors"
+                          title="Open analysis workspace"
+                        >
+                          View <ArrowRight className="w-3.5 h-3.5 ml-1" />
+                        </button>
+                        <button
+                          onClick={(e) => handleDelete(item.analysis_id, item.sample_name, e)}
+                          className="text-rose-400 hover:text-rose-300 inline-flex items-center p-1.5 rounded hover:bg-rose-950/60 transition-colors"
+                          title="Delete analysis"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      </div>
                     </td>
                   </tr>
                 ))}
                 {history.length === 0 && (
                   <tr>
-                    <td colSpan={5} className="px-6 py-8 text-center text-gray-500">
-                      No analyses found. Submit a sample to get started.
+                    <td colSpan={5} className="px-6 py-12 text-center text-slate-400">
+                      No analyses found. Ingest a sample above to start reverse engineering.
                     </td>
                   </tr>
                 )}

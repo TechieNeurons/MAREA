@@ -180,6 +180,7 @@ async def run_detection_engineer(
     indicators_of_compromise: List[Dict[str, Any]],
     knowledge_nodes: List[Any],
     profile: LLMProfile,
+    recorder: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """
     Orchestrates the DetectionEngineer agent:
@@ -190,29 +191,32 @@ async def run_detection_engineer(
     """
     analysis_id_str = str(analysis.id)
 
+    async def log_event(event_type: str, message: str, payload: Optional[Dict[str, Any]] = None):
+        data = payload.copy() if payload else {}
+        data.setdefault("agent", "DetectionEngineer")
+        data.setdefault("message", message)
+        if recorder:
+            await recorder.emit(event_type, "DetectionEngineer", message, data)
+        else:
+            await sse_manager.publish(analysis_id_str, event_type, data)
+
     # 1. Guard check: Only execute for SUSPICIOUS or MALICIOUS verdicts
     if verdict not in (VerdictEnum.SUSPICIOUS.value, VerdictEnum.MALICIOUS.value):
         logger.info(
             f"Skipping DetectionEngineer for analysis {analysis.id}: "
             f"verdict '{verdict}' is not SUSPICIOUS or MALICIOUS."
         )
-        await sse_manager.publish(
-            analysis_id_str,
+        await log_event(
             "agent_log",
-            {
-                "agent": "DetectionEngineer",
-                "message": f"Verdict is {verdict}; skipping detection rule generation.",
-            },
+            f"Verdict is {verdict}; skipping detection rule generation.",
+            {"agent": "DetectionEngineer"},
         )
         return get_skipped_detection_rules(verdict)
 
-    await sse_manager.publish(
-        analysis_id_str,
+    await log_event(
         "agent_log",
-        {
-            "agent": "DetectionEngineer",
-            "message": "Synthesizing verified static evidence into production detection engineering artifacts (YARA, Sigma, EDR, Suricata, WAF)...",
-        },
+        "Synthesizing verified static evidence into production detection engineering artifacts (YARA, Sigma, EDR, Suricata, WAF)...",
+        {"agent": "DetectionEngineer"},
     )
 
     artifacts = getattr(analysis, "artifacts", [])
@@ -279,13 +283,9 @@ async def run_detection_engineer(
         # Trigger 1-step self-repair attempt if compilation failed or 0 artifacts matched
         if not validated and (val_error or len(matched_arts) == 0):
             logger.info(f"YARA validation failed ({val_error}). Attempting 1-step LLM self-repair...")
-            await sse_manager.publish(
-                analysis_id_str,
+            await log_event(
                 "agent_log",
-                {
-                    "agent": "DetectionEngineer",
-                    "message": f"YARA verification notice: {val_error}. Performing automated self-repair loop...",
-                },
+                f"YARA verification notice: {val_error}. Performing automated self-repair loop...",
             )
 
             repair_messages = [
@@ -330,13 +330,9 @@ async def run_detection_engineer(
         detection_rules["yara"] = yara_data
 
         status_label = "verified" if validated else "unverified"
-        await sse_manager.publish(
-            analysis_id_str,
+        await log_event(
             "agent_log",
-            {
-                "agent": "DetectionEngineer",
-                "message": f"YARA rule compilation complete ({status_label}, {len(matched_arts)} artifact matches).",
-            },
+            f"YARA rule compilation complete ({status_label}, {len(matched_arts)} artifact matches).",
         )
     else:
         if isinstance(yara_data, dict):
@@ -378,13 +374,9 @@ async def run_detection_engineer(
                 "rule": None,
             }
 
-    await sse_manager.publish(
-        analysis_id_str,
+    await log_event(
         "agent_log",
-        {
-            "agent": "DetectionEngineer",
-            "message": "Detection engineering completed. Rules ready for security operations.",
-        },
+        "Detection engineering completed. Rules ready for security operations.",
     )
 
     return detection_rules

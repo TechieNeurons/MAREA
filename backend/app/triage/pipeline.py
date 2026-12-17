@@ -33,7 +33,7 @@ from app.triage.doc_analyzer import DocumentAnalyzer
 from app.triage.elf_analyzer import ELFAnalyzer
 from app.triage.entropy import calculate_entropy, sliding_window_entropy
 from app.triage.pe_analyzer import PEAnalyzer
-from app.triage.signatures import signature_engine
+from app.triage.signatures import is_valid_ioc_domain, signature_engine
 
 logger = logging.getLogger("marea.triage.pipeline")
 
@@ -466,6 +466,8 @@ class TriagePipeline:
                 ))
 
         for dom in iocs.get("domains", [])[:15]:
+            if not is_valid_ioc_domain(dom):
+                continue
             node_key = (KnowledgeNodeType.IOC.value, f"Domain:{dom}")
             if node_key not in self.created_knowledge_keys:
                 self.created_knowledge_keys.add(node_key)
@@ -558,7 +560,9 @@ class TriagePipeline:
                 ))
 
         # E. High Entropy Region (> 7.5) -> AntiAnalysis Packing Node
-        if sliding_ent.get("overall_entropy", 0.0) >= 7.2:
+        # Only flag for executable/binary files, NOT for ZIP or compressed archives
+        is_archive = any(t in (artifact.file_type or "").upper() for t in ("ZIP", "ARCHIVE", "COMPRESSED", "TAR", "7Z"))
+        if not is_archive and sliding_ent.get("overall_entropy", 0.0) >= 7.2:
             node_key = (KnowledgeNodeType.ANTI_ANALYSIS.value, "High Entropy Packing")
             if node_key not in self.created_knowledge_keys:
                 self.created_knowledge_keys.add(node_key)

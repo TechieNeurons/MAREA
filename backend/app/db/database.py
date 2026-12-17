@@ -122,6 +122,40 @@ async def init_db() -> None:
                     ))
                     await conn.execute(text(
                         """
+                        CREATE TABLE IF NOT EXISTS analysis_events (
+                            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                            analysis_id UUID NOT NULL REFERENCES analyses(id) ON DELETE CASCADE,
+                            seq INT NOT NULL,
+                            event_type VARCHAR(64) NOT NULL,
+                            agent VARCHAR(64) NOT NULL DEFAULT '',
+                            message TEXT NOT NULL DEFAULT '',
+                            payload JSONB NOT NULL DEFAULT '{}'::jsonb,
+                            created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+                        );
+                        CREATE INDEX IF NOT EXISTS idx_analysis_events_analysis_seq ON analysis_events (analysis_id, seq ASC);
+                        CREATE INDEX IF NOT EXISTS idx_analysis_events_event_type ON analysis_events (event_type);
+
+                        CREATE TABLE IF NOT EXISTS decompiled_functions (
+                            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                            analysis_id UUID NOT NULL REFERENCES analyses(id) ON DELETE CASCADE,
+                            artifact_id UUID NOT NULL REFERENCES artifacts(id) ON DELETE CASCADE,
+                            address VARCHAR(64) NOT NULL,
+                            original_name VARCHAR(255) NOT NULL,
+                            ai_name VARCHAR(255),
+                            language VARCHAR(32) NOT NULL DEFAULT 'c',
+                            source_code TEXT NOT NULL,
+                            ai_summary TEXT,
+                            inline_notes JSONB NOT NULL DEFAULT '[]'::jsonb,
+                            importance_score INT NOT NULL DEFAULT 0,
+                            is_entry_or_main BOOLEAN NOT NULL DEFAULT FALSE,
+                            created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+                        );
+                        CREATE INDEX IF NOT EXISTS idx_decompiled_functions_analysis ON decompiled_functions (analysis_id, importance_score DESC);
+                        CREATE INDEX IF NOT EXISTS idx_decompiled_functions_artifact ON decompiled_functions (artifact_id);
+                        """
+                    ))
+                    await conn.execute(text(
+                        """
                         DO $$
                         BEGIN
                             ALTER TABLE analyses DROP CONSTRAINT IF EXISTS chk_analysis_status;
@@ -139,6 +173,38 @@ async def init_db() -> None:
                                     'SHELLCODE_CARVED',
                                     'UNPACKED_PAYLOAD',
                                     'EXTRACTED_FROM_ARCHIVE'
+                                )
+                            );
+                            ALTER TABLE knowledge_nodes DROP CONSTRAINT IF EXISTS chk_knowledge_node_type;
+                            ALTER TABLE knowledge_nodes ADD CONSTRAINT chk_knowledge_node_type CHECK (
+                                node_type IN (
+                                    'ExecutionStep',
+                                    'Function',
+                                    'GlobalVariable',
+                                    'Capability',
+                                    'CryptoRoutine',
+                                    'AntiAnalysis',
+                                    'C2',
+                                    'Command',
+                                    'IOC'
+                                )
+                            );
+                            ALTER TABLE knowledge_edges DROP CONSTRAINT IF EXISTS chk_knowledge_edge_type;
+                            ALTER TABLE knowledge_edges ADD CONSTRAINT chk_knowledge_edge_type CHECK (
+                                edge_type IN (
+                                    'CALLS',
+                                    'RESOLVES_API',
+                                    'DECRYPTS',
+                                    'DECODES',
+                                    'SPAWNS',
+                                    'EXECUTES_CMD',
+                                    'CONNECTS_TO',
+                                    'PERSISTS_VIA',
+                                    'DELETES_SELF',
+                                    'QUERIES_ENV',
+                                    'STORES_HANDLE',
+                                    'IMPLEMENTS_TECHNIQUE',
+                                    'ASSOCIATED_WITH'
                                 )
                             );
                         EXCEPTION
